@@ -737,7 +737,19 @@ export default function App() {
       clearTimeout(t);
       const data = await res.json();
       setBusyMessage(null);
-      showToast("🚀 Limpeza Concluída", `${data.freed_str} recuperados no SSD!`);
+      if (data.deleted_files === 0 && data.skipped_files > 0) {
+        showToast(
+          "⚠️ Arquivos em Uso / Protegidos",
+          `0 B apagados (${data.skipped_files} arquivos estavam abertos pelo Windows/Navegador ou precisam do Modo Admin).`,
+        );
+      } else {
+        const skipNote =
+          data.skipped_files > 0 ? ` (${data.skipped_files} em uso foram pulados)` : "";
+        showToast(
+          "🚀 Limpeza Real Concluída!",
+          `${data.freed_str} apagados (${data.deleted_files} arquivos)${skipNote}.`,
+        );
+      }
       fetchTelemetry();
       fetchSafeCategories();
     } catch {

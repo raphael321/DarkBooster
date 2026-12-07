@@ -1065,54 +1065,66 @@ def set_nitrosense_fan_mode(fan_mode: str, custom_speed: int = 75) -> tuple[bool
         except Exception:
             pass
 
-    # 2. Construct AcerGamingFunction WMI command
-    # Fan behavior bitmasks for Acer Nitro (CPU Fan bit0 + GPU Fan bit3 = 0x09 << 16):
-    # Auto: 0x00090041 | Max (100%): 0x00090082 | Custom: 0x000900C3
+    # 2. Construct REAL AcerGamingFunction WMI command for Acer Nitro (ANV15-41)
+    # Bit Layout (SetGamingFanBehavior gmInput uint64):
+    #   Bits 0-15  = Fan Group Bitmap: CPU Fan (bit 0 = 0x1) | GPU Fan (bit 3 = 0x8) => 0x0009
+    #   Bits 16-17 = CPU Fan Mode (1 = Auto, 2 = Turbo/Max, 3 = Custom)
+    #   Bits 22-23 = GPU Fan Mode (1 = Auto, 2 = Turbo/Max, 3 = Custom)
     if fan_mode == "auto":
-        behavior_val = 0x00090041
+        behavior_val = (1 << 16) | (1 << 22) | 0x0009  # 0x00410009
         speed_cmd = ""
         msg = "🔄 Ventoinhas da CPU e RTX 4050 em Modo Automático Inteligente!"
     elif fan_mode == "max":
-        behavior_val = 0x00090082
+        behavior_val = (2 << 16) | (2 << 22) | 0x0009  # 0x00820009
         cpu_sp = (100 << 8) | 0x01
         gpu_sp = (100 << 8) | 0x04
         speed_cmd = (
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{cpu_sp}}} -ErrorAction SilentlyContinue; "
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{gpu_sp}}} -ErrorAction SilentlyContinue; "
+            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{cpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
+            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{gpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
         )
         msg = "🌪️ Ventoinhas do Acer Nitro em VELOCIDADE MÁXIMA (100% CoolBoost Turbo)!"
     else:
-        behavior_val = 0x000900C3
+        behavior_val = (3 << 16) | (3 << 22) | 0x0009  # 0x00C30009
         cpu_sp = (speed_clamped << 8) | 0x01
         gpu_sp = (speed_clamped << 8) | 0x04
         speed_cmd = (
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{cpu_sp}}} -ErrorAction SilentlyContinue; "
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{gpu_sp}}} -ErrorAction SilentlyContinue; "
+            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{cpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
+            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{gpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
         )
         msg = f"🌬️ Ventoinhas do Acer Nitro ajustadas para {speed_clamped}% (CPU & GPU)!"
 
     ps_wmi = (
-        "$inst = Get-CimInstance -Namespace root\\wmi -ClassName AcerGamingFunction -ErrorAction SilentlyContinue; "
-        "if ($inst) { "
-        f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanBehavior -Arguments @{{gmInput=[uint64]{behavior_val}}} -ErrorAction SilentlyContinue; "
+        "$inst = Get-CimInstance -Namespace root\\wmi -ClassName AcerGamingFunction -ErrorAction Stop; "
+        "if (-not $inst) { Write-Output 'NO_WMI'; exit 2 }; "
+        f"$r = Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanBehavior -Arguments @{{gmInput=[uint64]{behavior_val}}} -ErrorAction Stop; "
         f"{speed_cmd}"
-        "}"
+        "Write-Output ('OK:' + $r.gmOutput)"
     )
 
     if is_user_admin():
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_wmi],
                 capture_output=True,
-                timeout=3.5,
+                text=True,
+                timeout=4.0,
                 creationflags=CREATE_NO_WINDOW,
             )
-        except Exception:
-            pass
+            out = (res.stdout or "").strip()
+            if res.returncode == 0 and "OK:" in out:
+                return True, msg
+            err = (res.stderr or out or "Erro WMI AcerGamingFunction").strip()
+            return False, f"⚠️ A placa-mãe recusou o comando da ventoinha ({err[:90]}). Tente pelo botão 'Abrir App NitroSense ↗'."
+        except Exception as e:
+            return False, f"⚠️ Erro ao enviar comando WMI da ventoinha: {e}"
     else:
-        run_admin_command("powershell.exe", f'-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "{ps_wmi}"')
-
-    return True, msg
+        launched = run_admin_command(
+            "powershell.exe",
+            f'-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "{ps_wmi}"',
+        )
+        if not launched:
+            return False, "⚠️ Permissão de Administrador necessária para controlar as ventoinhas! Clique em 'Ativar Modo Admin do Sistema' no topo."
+        return True, msg + " (Comando Admin enviado à BIOS Acer)"
 
 
 def set_power_thermal_mode(mode_id: str) -> tuple[bool, str]:

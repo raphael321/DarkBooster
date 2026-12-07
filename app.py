@@ -484,17 +484,20 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             cats = scanner.scan_safe_categories()
             freed_total = 0
             deleted_total = 0
+            skipped_total = 0
             for c in cats:
                 if c["id"] in ids:
-                    fr, dl = scanner.clean_safe_category(c)
+                    fr, dl, sk = scanner.clean_safe_category_detailed(c)
                     freed_total += fr
                     deleted_total += dl
+                    skipped_total += sk
             self._send_json(
                 {
                     "ok": True,
                     "freed_bytes": freed_total,
                     "freed_str": scanner.format_size(freed_total),
                     "deleted_files": deleted_total,
+                    "skipped_files": skipped_total,
                 }
             )
             return

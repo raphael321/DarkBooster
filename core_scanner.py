@@ -155,20 +155,26 @@ def get_safe_categories() -> list[dict]:
         except Exception:
             pass
 
-    # Opera caches
+    # Opera & Opera GX caches (both root and \Default\ profile)
     opera_caches = [
         p
         for p in [
             os.path.join(LOCALAPPDATA, "Opera Software", "Opera Stable", "Cache"),
+            os.path.join(LOCALAPPDATA, "Opera Software", "Opera Stable", "Default", "Cache"),
             os.path.join(LOCALAPPDATA, "Opera Software", "Opera Stable", "System Cache"),
+            os.path.join(LOCALAPPDATA, "Opera Software", "Opera Stable", "Default", "System Cache"),
             os.path.join(APPDATA, "Opera Software", "Opera Stable", "Cache"),
-            os.path.join(APPDATA, "Opera Software", "Opera Stable", "Code Cache"),
-            os.path.join(APPDATA, "Opera Software", "Opera Stable", "GPUCache"),
-            os.path.join(APPDATA, "Opera Software", "Opera Stable", "Service Worker", "CacheStorage"),
+            os.path.join(APPDATA, "Opera Software", "Opera Stable", "Default", "Code Cache"),
+            os.path.join(APPDATA, "Opera Software", "Opera Stable", "Default", "GPUCache"),
             os.path.join(LOCALAPPDATA, "Opera Software", "Opera GX Stable", "Cache"),
-            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "Cache"),
-            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "Code Cache"),
-            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "GPUCache"),
+            os.path.join(LOCALAPPDATA, "Opera Software", "Opera GX Stable", "Default", "Cache"),
+            os.path.join(LOCALAPPDATA, "Opera Software", "Opera GX Stable", "Default", "System Cache"),
+            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "Default", "Code Cache"),
+            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "Default", "GPUCache"),
+            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "Default", "Service Worker", "CacheStorage"),
+            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "Default", "Service Worker", "ScriptCache"),
+            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "GrShaderCache"),
+            os.path.join(APPDATA, "Opera Software", "Opera GX Stable", "ShaderCache"),
         ]
         if os.path.exists(p)
     ]
@@ -721,24 +727,26 @@ def empty_windows_recycle_bin() -> tuple[bool, str]:
         return False, str(e)
 
 
-def _delete_tree_best_effort(target_path: str, delete_root: bool = False) -> tuple[int, int]:
+def _delete_tree_best_effort(target_path: str, delete_root: bool = False) -> tuple[int, int, int]:
     """
     Deletes files inside target_path while safely skipping any file currently locked by Windows.
-    Returns (freed_bytes, deleted_files_count).
+    Returns (freed_bytes, deleted_files_count, skipped_locked_count).
     """
     if not os.path.exists(target_path):
-        return 0, 0
+        return 0, 0, 0
 
     freed = 0
     deleted = 0
+    skipped = 0
 
     if os.path.isfile(target_path) or os.path.islink(target_path):
         try:
             sz = os.path.getsize(target_path)
+            os.chmod(target_path, 0o777)
             os.remove(target_path)
-            return sz, 1
+            return sz, 1, 0
         except Exception:
-            return 0, 0
+            return 0, 0, 1
 
     for root, dirs, files in os.walk(target_path, topdown=False):
         for f in files:
@@ -750,7 +758,7 @@ def _delete_tree_best_effort(target_path: str, delete_root: bool = False) -> tup
                 freed += sz
                 deleted += 1
             except Exception:
-                pass
+                skipped += 1
         for d in dirs:
             dp = os.path.join(root, d)
             try:
@@ -764,30 +772,45 @@ def _delete_tree_best_effort(target_path: str, delete_root: bool = False) -> tup
         except Exception:
             pass
 
-    return freed, deleted
+    return freed, deleted, skipped
 
 
-def clean_safe_category(cat: dict) -> tuple[int, int]:
-    """Executes cleanup for a single Tier-1 SAFE category. Returns (freed_bytes, deleted_files)."""
+def clean_safe_category_detailed(cat: dict) -> tuple[int, int, int]:
+    """
+    Executes verified cleanup for a single Tier-1 SAFE category.
+    Returns (real_freed_bytes, deleted_files, skipped_locked_files).
+    """
     action = cat.get("action_type", "delete_contents")
     if action == "empty_recycle_bin":
-        sz_before = cat.get("size_bytes", 0)
+        sz_before, fc_before, _ = fast_dir_size(r"C:\$Recycle.Bin", max_seconds=0.6)
         empty_windows_recycle_bin()
-        return sz_before, cat.get("file_count", 1)
+        sz_after, fc_after, _ = fast_dir_size(r"C:\$Recycle.Bin", max_seconds=0.6)
+        real_freed = max(0, sz_before - sz_after)
+        real_deleted = max(0, fc_before - fc_after)
+        return real_freed, real_deleted, fc_after
 
     total_freed = 0
     total_deleted = 0
+    total_skipped = 0
     delete_root = action == "delete_paths"
 
     for p in cat.get("paths", []):
         if os.path.exists(p):
-            fr, dl = _delete_tree_best_effort(p, delete_root=delete_root)
+            fr, dl, sk = _delete_tree_best_effort(p, delete_root=delete_root)
             total_freed += fr
             total_deleted += dl
+            total_skipped += sk
 
-    return total_freed, total_deleted
+    return total_freed, total_deleted, total_skipped
+
+
+def clean_safe_category(cat: dict) -> tuple[int, int]:
+    """Backward-compatible wrapper returning (freed_bytes, deleted_files)."""
+    fr, dl, _ = clean_safe_category_detailed(cat)
+    return fr, dl
 
 
 def delete_permission_item(target_path: str) -> tuple[int, int]:
     """Deletes a user-authorized Tier-2 item and returns (freed_bytes, deleted_files)."""
-    return _delete_tree_best_effort(target_path, delete_root=True)
+    fr, dl, _ = _delete_tree_best_effort(target_path, delete_root=True)
+    return fr, dl
