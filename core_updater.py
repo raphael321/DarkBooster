@@ -2,7 +2,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import urllib.request
 import zipfile
@@ -73,11 +72,29 @@ def check_for_updates() -> dict:
     return result
 
 
+def _has_local_work() -> bool:
+    """True when the Git folder is not a clean copy of main, so an update could overwrite work."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=APP_DIR, capture_output=True, text=True, timeout=10, check=True,
+            creationflags=CREATE_NO_WINDOW,
+        ).stdout.strip()
+
+    try:
+        return git("rev-parse", "--abbrev-ref", "HEAD") != "main" or bool(git("status", "--porcelain", "-uno"))
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
 def download_and_apply_update() -> tuple[bool, str]:
     """
     Updates DarkBooster from GitHub (main branch) while preserving the user's config.json.
     Works both for Git clones (via git pull) and ZIP installations (via direct ZIP download).
     """
+    if os.path.isdir(os.path.join(APP_DIR, ".git")) and _has_local_work():
+        return False, "Esta pasta tem alterações locais ou está em outro branch. A atualização foi cancelada para não apagar esse trabalho."
+
     # 1. Backup user's config.json in memory so personal settings/folders are NEVER lost
     config_backup = None
     if os.path.exists(CONFIG_FILE):

@@ -33,7 +33,8 @@ export const recursiveErosionSource = `<!DOCTYPE html>
 <script>
 (function() {
   const canvas = document.getElementById('c');
-  const ctx = canvas.getContext('2d', { alpha: false });
+  // willReadFrequently keeps the picture in RAM: a frozen GPU canvas can be discarded and turn black
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
   let width = 0, height = 0;
 
   function resize() {
@@ -43,7 +44,6 @@ export const recursiveErosionSource = `<!DOCTYPE html>
     canvas.width = width;
     canvas.height = height;
   }
-  window.addEventListener('resize', resize);
   resize();
 
   function erosionField(x, y, z, t) {
@@ -52,7 +52,7 @@ export const recursiveErosionSource = `<!DOCTYPE html>
     return s1 + s2;
   }
 
-  // Smooth 800-particle Fibonacci sphere at 35 FPS (<2% CPU)
+  // Smooth 800-particle Fibonacci sphere at 20 FPS
   const NUM_PARTICLES = 800;
   const particles = [];
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -75,15 +75,45 @@ export const recursiveErosionSource = `<!DOCTYPE html>
 
   let time = 0;
   let lastFrame = 0;
-  const FRAME_MS = 28; // Smooth 35 FPS
+  const FRAME_MS = 50; // 20 FPS
+
+  let paused = false;
+  let running = true;
+  // The sphere turns for a few seconds when the window opens or is used again, then rests
+  const SPIN_MS = 6000;
+  let spinUntil = performance.now() + SPIN_MS;
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent) return;
+    paused = Boolean(event.data && event.data.paused);
+    if (!paused) spinUntil = performance.now() + SPIN_MS;
+    if (!paused && !running) {
+      running = true;
+      requestAnimationFrame(render);
+    }
+  });
+
+  // Resizing clears the canvas, so draw at least one new frame
+  window.addEventListener('resize', function () {
+    resize();
+    lastFrame = 0;
+    draw();
+  });
 
   function render(now) {
+    if (paused || now > spinUntil) {
+      running = false;
+      return;
+    }
     requestAnimationFrame(render);
     if (document.hidden || (now - lastFrame) < FRAME_MS) {
       return;
     }
     lastFrame = now;
-    time += 0.014;
+    draw();
+  }
+
+  function draw() {
+    time += 0.025;
     const isLight = document.documentElement.dataset.sfMode === 'light';
 
     ctx.fillStyle = isLight ? '#f4f3f1' : '#0a0908';

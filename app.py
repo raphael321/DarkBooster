@@ -3,6 +3,7 @@ from ctypes import wintypes
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -44,8 +45,71 @@ PYTHONW_EXE = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
 if not os.path.exists(PYTHONW_EXE):
     PYTHONW_EXE = sys.executable
 
+# Every /api/ call must carry this key. Only our own page receives it, so other sites cannot give orders.
+API_TOKEN = secrets.token_urlsafe(32)
+ALLOWED_HOSTS = {f"{HOST}:{PORT}"}
+
 _open_window_lock = threading.Lock()
 _last_window_launch_time = 0.0
+
+
+class ShownPaths:
+    """Paths the app itself listed on screen. Only these can be deleted by the interface."""
+
+    LIMIT = 50_000
+
+    def __init__(self):
+        self._paths: set[str] = set()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def add(self, paths) -> None:
+        with self._lock:
+            if len(self._paths) > self.LIMIT:
+                self._paths.clear()
+            self._paths.update(self._key(p) for p in paths if p)
+
+    def reason_to_refuse(self, path) -> str | None:
+        if not isinstance(path, str) or not path:
+            return "Caminho inválido."
+        with self._lock:
+            known = self._key(path) in self._paths
+        if not known:
+            return "Este caminho não veio de uma lista mostrada pelo app. Atualize a lista e tente de novo."
+        return scanner.protected_path_reason(path)
+
+
+shown_paths = ShownPaths()
+
+_app_ram_cache = {"ts": 0.0, "mb": 0.0}
+
+
+def get_app_total_ram_mb() -> float:
+    """RAM of the whole app: background process, window, and its WebView2 processes."""
+    now = time.time()
+    if now - _app_ram_cache["ts"] < 12:
+        return _app_ram_cache["mb"]
+    procs = {os.getpid(): psutil.Process()}
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            if (p.info["name"] or "").lower() in ("pythonw.exe", "python.exe"):
+                cmd = p.cmdline()
+                if "--native-window" in cmd and any(os.path.basename(c).lower() == "app.py" for c in cmd):
+                    procs[p.pid] = p
+                    procs.update({c.pid: c for c in p.children(recursive=True)})
+        except psutil.Error:
+            continue
+    total = 0
+    for p in procs.values():
+        try:
+            total += p.memory_info().rss
+        except psutil.Error:
+            continue
+    _app_ram_cache.update(ts=now, mb=round(total / (1024 * 1024), 1))
+    return _app_ram_cache["mb"]
 
 
 def create_tray_icon_image(alert: bool = False) -> Image.Image:
@@ -352,6 +416,33 @@ def run_native_webview_window():
             apply_taskbar_icon_to_hwnd(hwnd)
         focus_existing_app_window()
 
+    def watch_window_memory():
+        """Reloads the page when its WebView2 grows past the limit while nobody is using it."""
+        last_reload = 0.0
+        user32 = ctypes.windll.user32
+        while True:
+            time.sleep(60)
+            try:
+                limit = int(scanner.load_config().get("window_ram_limit_mb", 1500))
+                used = 0
+                for child in psutil.Process().children(recursive=True):
+                    try:
+                        used += child.memory_info().rss
+                    except psutil.Error:
+                        continue
+                if used / (1024 * 1024) < limit or time.time() - last_reload < 900:
+                    continue
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+                if pid.value == os.getpid() or win.evaluate_js("Boolean(window.__dbBusy)"):
+                    continue
+                last_reload = time.time()
+                win.load_url(URL)
+            except Exception:
+                continue
+
+    threading.Thread(target=watch_window_memory, daemon=True).start()
+
     webview.start(on_shown, gui="edgechromium", icon=ICO_PATH if os.path.exists(ICO_PATH) else None)
     os._exit(0)
 
@@ -382,9 +473,43 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def _send_index(self):
+        """Serves the page with this run's key inside. Other origins cannot read this answer."""
+        with open(os.path.join(DIST_DIR, "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        tag = f'<meta name="db-token" content="{API_TOKEN}" />'
+        body = html.replace("</head>", f"{tag}</head>", 1).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _is_allowed(self, path: str) -> bool:
+        """Refuses foreign host names (DNS rebinding) and /api/ calls without the key."""
+        if self.headers.get("Host", "") not in ALLOWED_HOSTS:
+            self._send_json({"error": "Host recusado"}, status=403)
+            return False
+        if path.startswith("/api/"):
+            sent = self.headers.get("X-DarkBooster-Token", "").encode("utf-8", "replace")
+            if not secrets.compare_digest(sent, API_TOKEN.encode()):
+                self._send_json({"error": "Chave ausente ou inválida"}, status=403)
+                return False
+        return True
+
+    def do_HEAD(self):
+        self.send_error(405)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if not self._is_allowed(path):
+            return
+        if path in ("/", "/index.html"):
+            self._send_index()
+            return
 
         if path == "/api/telemetry":
             du = psutil.disk_usage("C:\\")
@@ -393,7 +518,6 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             sys_files = opt.get_system_root_files_info()
             rendering, render_apps = opt.is_rendering_active()
             cfg = scanner.load_config()
-            my_rss = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
             vram_pct = (gpu["vram_used_mb"] / gpu["vram_total_mb"] * 100.0) if gpu.get("vram_total_mb") else 0.0
 
             self._send_json(
@@ -410,7 +534,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
                         "used_gb": round((vm.total - vm.available) / (1024 ** 3), 2),
                         "avail_gb": round(vm.available / (1024 ** 3), 2),
                         "percent_used": round(vm.percent, 1),
-                        "app_rss_mb": round(my_rss, 2),
+                        "app_rss_mb": get_app_total_ram_mb(),
                     },
                     "gpu": {
                         **gpu,
@@ -427,6 +551,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
                         "auto_clean_safe_on_low_disk": bool(cfg.get("auto_clean_safe_on_low_disk", False)),
                         "pause_during_render": bool(cfg.get("pause_during_render", True)),
                         "startup_enabled": get_startup_registry_status(),
+                        "lite_mode": bool(cfg.get("lite_mode", False)),
                     },
                 }
             )
@@ -440,6 +565,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
         if path == "/api/permission-items":
             cfg = scanner.load_config()
             items = scanner.scan_permission_items(cfg.get("custom_channel_paths"))
+            shown_paths.add(i["path"] for i in items)
             self._send_json({"items": items})
             return
 
@@ -451,6 +577,8 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
         if path == "/api/duplicates":
             cfg = scanner.load_config()
             dups = scanner.scan_duplicate_files(cfg.get("custom_channel_paths"), min_size_mb=10)
+            for d in dups:
+                shown_paths.add(d["all_paths"])
             self._send_json({"duplicates": dups})
             return
 
@@ -472,12 +600,41 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             self._send_json(updater.check_for_updates())
             return
 
+        if path == "/api/memory-xray":
+            cfg = scanner.load_config()
+            blacklist = cfg.get("zombie_blacklist", [])
+            xray = opt.get_kernel_memory_xray()
+            scan = opt.scan_zombies_and_hogs(blacklist)
+            self._send_json(
+                {
+                    "xray": xray,
+                    "zombies": scan["zombies"],
+                    "heavy_apps": scan["heavy_apps"],
+                    "zombies_total_mb": scan["zombies_total_mb"],
+                    "heavy_total_mb": scan["heavy_total_mb"],
+                    "disk_shortcuts": scanner.get_full_disk_shortcuts(),
+                    "guard": {
+                        "auto_ram_purge_enabled": bool(cfg.get("auto_ram_purge_enabled", False)),
+                        "auto_ram_purge_pct": int(cfg.get("auto_ram_purge_pct", 78)),
+                        "auto_zombie_guard": bool(cfg.get("auto_zombie_guard", False)),
+                        "zombie_blacklist": blacklist,
+                    },
+                }
+            )
+            return
+
         return super().do_GET()
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        body = self._read_json_body()
+        if not self._is_allowed(path):
+            return
+        try:
+            body = self._read_json_body()
+        except ValueError:
+            self._send_json({"error": "Pedido inválido"}, status=400)
+            return
 
         if path == "/api/clean-safe":
             ids = set(body.get("ids", []))
@@ -518,19 +675,138 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
         if path == "/api/drilldown":
             folder = body.get("path", "")
             rows = scanner.scan_subfolders_of(folder) if os.path.exists(folder) else []
+            shown_paths.add(r["path"] for r in rows)
             self._send_json({"rows": rows})
             return
 
         if path == "/api/inspect-paths":
             paths = body.get("paths", [])
             rows = scanner.inspect_multiple_paths(paths)
+            shown_paths.add(r["path"] for r in rows)
             self._send_json({"rows": rows})
             return
 
         if path == "/api/inspect-process":
             pids = body.get("pids", [])
-            details = opt.inspect_process_details(pids)
-            self._send_json({"details": details})
+            full = opt.inspect_process_full_access(pids)
+            self._send_json(full)
+            return
+
+        if path == "/api/super-ram-boost":
+            res = opt.super_kernel_ram_purge()
+            self._send_json(res)
+            return
+
+        if path == "/api/exterminate-zombies":
+            cfg = scanner.load_config()
+            res = opt.exterminate_all_zombies(include_blacklist=False)
+            self._send_json(
+                {
+                    "ok": True,
+                    "title": "🧟 Caça-zumbis",
+                    "message": (
+                        f"{res['killed_count']} processo(s) abandonado(s) encerrado(s) ({', '.join(res['names_killed'][:5])}), ~{res['freed_mb']:.0f} MB liberados."
+                        if res["killed_count"] > 0
+                        else "Nenhum processo abandonado confirmado agora."
+                    ),
+                    **res,
+                }
+            )
+            return
+
+        if path == "/api/process-action":
+            action = body.get("action", "")
+            pids = body.get("pids", [])
+            name = body.get("name", "")
+
+            if action == "freeze":
+                cnt, freed_mb = opt.freeze_process_group(pids, name)
+                self._send_json(
+                    {
+                        "ok": cnt > 0,
+                        "title": "❄️ App Congelado (Abas Preservadas!)",
+                        "message": f"{name}: {cnt} instância(s) pausadas (0% CPU) e ~{freed_mb} MB devolvidos à RAM!",
+                    }
+                )
+                return
+
+            if action == "unfreeze":
+                cnt = opt.unfreeze_process_group(pids, name)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "title": "▶️ App Descongelado",
+                        "message": f"{name}: {cnt} instância(s) retomadas normalmente!",
+                    }
+                )
+                return
+
+            if action == "kill_tree":
+                k, freed_mb = opt.kill_process_tree_group(pids, name)
+                self._send_json(
+                    {
+                        "ok": k > 0,
+                        "title": "💀 Árvore de Processos Encerrada",
+                        "message": f"{name}: {k} processo(s) mortos (incluindo filhos) | ~{freed_mb} MB liberados!",
+                    }
+                )
+                return
+
+            if action == "shutdown_wsl":
+                ok, msg = opt.shutdown_wsl_vms()
+                self._send_json({"ok": ok, "title": "📦 VM / WSL2 (vmmem)", "message": msg})
+                return
+
+            if action == "toggle_blacklist":
+                cfg = scanner.load_config()
+                bl = list(cfg.get("zombie_blacklist", []))
+                low_map = {x.lower(): x for x in bl}
+                if name.lower() in low_map:
+                    bl.remove(low_map[name.lower()])
+                    msg = f"'{name}' removido da Lista Negra Auto-Kill."
+                else:
+                    bl.append(name)
+                    msg = f"'{name}' adicionado à Lista Negra Auto-Kill (Guarda Anti-Zumbi)!"
+                cfg["zombie_blacklist"] = bl
+                scanner.save_config(cfg)
+                if self.controller:
+                    self.controller.config = cfg
+                self._send_json({"ok": True, "title": "🛡️ Lista Negra Anti-Zumbi", "message": msg, "blacklist": bl})
+                return
+
+            if action == "save_ram_guard":
+                cfg = scanner.load_config()
+                cfg["auto_ram_purge_enabled"] = bool(body.get("auto_ram_purge_enabled", False))
+                cfg["auto_ram_purge_pct"] = max(55, min(95, int(body.get("auto_ram_purge_pct", 78))))
+                cfg["auto_zombie_guard"] = bool(body.get("auto_zombie_guard", False))
+                scanner.save_config(cfg)
+                if self.controller:
+                    self.controller.config = cfg
+                self._send_json(
+                    {
+                        "ok": True,
+                        "title": "🛡️ Guarda Anti-Zumbi & Auto-RAM Salvo",
+                        "message": f"Auto-Purge > {cfg['auto_ram_purge_pct']}% RAM: {'ATIVO' if cfg['auto_ram_purge_enabled'] else 'Desligado'} | Guarda Auto-Kill: {'ATIVO' if cfg['auto_zombie_guard'] else 'Desligado'}.",
+                    }
+                )
+                return
+
+            self._send_json({"ok": False, "title": "Aviso", "message": "Ação desconhecida."})
+            return
+
+        if path == "/api/force-delete":
+            target = body.get("path", "")
+            refusal = shown_paths.reason_to_refuse(target)
+            ok, msg, freed = (False, f"🛡️ {refusal}", 0) if refusal else opt.force_unlock_and_delete(target)
+            self._send_json(
+                {
+                    "ok": ok,
+                    "title": "🔓 Exclusão Forçada" if ok else "⚠️ Bloqueado",
+                    "message": msg,
+                    "freed_bytes": freed,
+                    "freed_str": scanner.format_size(freed),
+                }
+            )
             return
 
         if path == "/api/system-tool":
@@ -570,11 +846,13 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
                 self._send_json({"ok": ok, "title": "🔋 Controle Térmico & Energia", "message": msg})
                 return
             if kind == "set_fan_mode":
-                ok, msg = opt.set_nitrosense_fan_mode(
+                ok, msg, needs_admin = opt.set_nitrosense_fan_mode(
                     body.get("fan_mode", "auto"),
                     int(body.get("custom_speed", 75)),
                 )
-                self._send_json({"ok": ok, "title": "🌪️ Ventoinhas Acer NitroSense", "message": msg})
+                self._send_json(
+                    {"ok": ok, "title": "🌪️ Ventoinhas Acer Nitro", "message": msg, "needs_admin": needs_admin}
+                )
                 return
             self._send_json({"ok": False, "title": "Aviso", "message": "Ação desconhecida."})
             return
@@ -603,11 +881,11 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
                 exe_path = os.path.join(APP_DIR, "DarkStudio_Optimizer.exe")
             app_script = os.path.join(APP_DIR, "app.py")
             if os.path.exists(exe_path):
-                opt.run_admin_command(exe_path, "")
+                launched = opt.run_admin_command(exe_path, "--wait-port")
             else:
-                opt.run_admin_command(PYTHONW_EXE, f'"{app_script}"')
-            self._send_json({"ok": True})
-            if self.controller:
+                launched = opt.run_admin_command(PYTHONW_EXE, f'"{app_script}" --wait-port')
+            self._send_json({"ok": launched})
+            if launched and self.controller:
                 threading.Timer(0.5, lambda: self.controller._tray_quit()).start()
             return
 
@@ -641,8 +919,12 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             paths = body.get("paths", [])
             freed_total = 0
             deleted_total = 0
+            refused = []
             for p in paths:
-                if p and os.path.exists(p):
+                reason = shown_paths.reason_to_refuse(p)
+                if reason:
+                    refused.append({"path": str(p), "reason": reason})
+                elif os.path.exists(p):
                     fr, dl = scanner.delete_permission_item(p)
                     freed_total += fr
                     deleted_total += dl
@@ -653,6 +935,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
                     "freed_bytes": freed_total,
                     "freed_str": scanner.format_size(freed_total),
                     "deleted_files": deleted_total,
+                    "refused": refused,
                 }
             )
             return
@@ -688,7 +971,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
                 self._send_json(
                     {
                         "title": "🧹 Caça-Zumbis Concluído",
-                        "message": f"Encerrados {killed} workers headless/render órfãos (~{freed_mb} MB liberados).",
+                        "message": f"{killed} processo(s) abandonado(s) encerrado(s) (~{freed_mb} MB). Renders em andamento não são tocados.",
                     }
                 )
                 return
@@ -782,6 +1065,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             cfg["ssd_alert_threshold_gb"] = float(body.get("ssd_alert_threshold_gb", 25.0))
             cfg["pause_during_render"] = bool(body.get("pause_during_render", True))
             cfg["auto_clean_safe_on_low_disk"] = bool(body.get("auto_clean_safe_on_low_disk", False))
+            cfg["lite_mode"] = bool(body.get("lite_mode", False))
             scanner.save_config(cfg)
             if self.controller:
                 self.controller.config = cfg
@@ -798,7 +1082,7 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             opt.trim_self_memory()
             if self.controller:
                 self.controller.notify_tray(
-                    "🛡️ DarkStudio em 2º Plano (<3 MB RAM)",
+                    "🛡️ DarkBooster em 2º plano",
                     "Janela nativa fechada para liberar 100% de RAM/GPU durante seus renders. Clique no ícone perto do relógio quando precisar!",
                 )
             self._send_json({"ok": True})
@@ -813,6 +1097,8 @@ class DarkStudioController:
         self.running = True
         self.last_alert_time = 0.0
         self.tray_icon: pystray.Icon | None = None
+        self.zombies: list[dict] = []
+        self.notified_zombies: set[tuple[int, float]] = set()
 
         self._start_http_server()
         threading.Thread(target=self._background_monitor_loop, daemon=True).start()
@@ -836,6 +1122,7 @@ class DarkStudioController:
         menu = pystray.Menu(
             pystray.MenuItem("🚀 Abrir App Nativo DarkBooster", lambda icon, item: open_native_app_window(), default=True),
             pystray.MenuItem("⚡ Boost Rápido de RAM (Pré-Render)", self._tray_quick_ram_boost),
+            pystray.MenuItem(self._tray_zombie_label, self._tray_kill_zombies),
             pystray.MenuItem("🧹 Limpar Temp Remotion & Shaders", self._tray_quick_safe_clean),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("❌ Sair Completamente", self._tray_quit),
@@ -857,12 +1144,57 @@ class DarkStudioController:
 
     def _tray_quick_ram_boost(self, icon=None, item=None):
         killed, k_mb = opt.kill_orphan_render_workers()
-        res = opt.optimize_system_ram()
-        msg = f"RAM Liberada: ~{res['freed_mb'] + k_mb:.0f} MB | Disponível: {res['available_gb']} GB"
+        res = opt.super_kernel_ram_purge()
+        msg = res["message"]
         if killed:
-            msg += f" ({killed} processos headless zumbis encerrados)"
-        self.notify_tray("⚡ Boost de RAM Concluído", msg)
+            msg = f"({killed} processos abandonados fechados) " + msg
+        self.notify_tray(res["title"], msg)
         opt.trim_self_memory()
+
+    def _tray_zombie_label(self, _item=None) -> str:
+        if not self.zombies:
+            return "🧟 Nenhum processo abandonado"
+        total = sum(z["ram_mb"] for z in self.zombies)
+        return f"🧟 Encerrar {len(self.zombies)} abandonado(s) (~{total:.0f} MB)"
+
+    def _tray_kill_zombies(self, icon=None, item=None):
+        res = opt.exterminate_all_zombies()
+        self.zombies = []
+        if res["killed_count"]:
+            msg = f"{res['killed_count']} processo(s) encerrado(s), ~{res['freed_mb']:.0f} MB liberados."
+        else:
+            msg = "Nenhum processo abandonado confirmado agora."
+        self.notify_tray("🧟 Caça-zumbis", msg)
+        self._refresh_tray_menu()
+
+    def _refresh_tray_menu(self):
+        if self.tray_icon:
+            try:
+                self.tray_icon.update_menu()
+            except Exception:
+                pass
+
+    def _hunt_zombies(self):
+        """Runs once a minute in the background, with the window closed or open."""
+        if self.config.get("auto_zombie_guard", False):
+            res = opt.exterminate_all_zombies(self.config.get("zombie_blacklist", []), include_blacklist=True)
+            self.zombies = []
+            if res["killed_count"]:
+                self.notify_tray(
+                    "🧟 Processos abandonados encerrados",
+                    f"{', '.join(res['names_killed'][:4])}: ~{res['freed_mb']:.0f} MB liberados.",
+                )
+        else:
+            self.zombies = opt.orphan_tracker.update()
+            keys = {(z["pid"], z["create_time"]) for z in self.zombies}
+            if keys - self.notified_zombies:
+                total = sum(z["ram_mb"] for z in self.zombies)
+                self.notify_tray(
+                    f"🧟 {len(self.zombies)} processo(s) abandonado(s) na RAM",
+                    f"~{total:.0f} MB. Clique com o botão direito neste ícone para encerrar.",
+                )
+            self.notified_zombies = keys
+        self._refresh_tray_menu()
 
     def _tray_quick_safe_clean(self, icon=None, item=None):
         cats = scanner.scan_safe_categories()
@@ -884,6 +1216,7 @@ class DarkStudioController:
         os._exit(0)
 
     def _background_monitor_loop(self):
+        last_ram_purge = 0.0
         while self.running:
             try:
                 interval = max(25, int(self.config.get("check_interval_seconds", 60)))
@@ -893,6 +1226,21 @@ class DarkStudioController:
                 rendering, render_apps = opt.is_rendering_active()
                 if self.config.get("auto_render_priority", True):
                     opt.apply_render_priority_boost(enable=True)
+
+                self._hunt_zombies()
+
+                # v3.0 Auto-RAM Kernel Purge (prevents 27GB/32GB invisible Standby bloat!)
+                vm_pct = psutil.virtual_memory().percent
+                ram_limit = int(self.config.get("auto_ram_purge_pct", 78))
+                if (
+                    self.config.get("auto_ram_purge_enabled", False)
+                    and vm_pct >= ram_limit
+                    and not rendering
+                    and (time.time() - last_ram_purge) > 180
+                ):
+                    last_ram_purge = time.time()
+                    opt.super_kernel_ram_purge()
+
                 if rendering and self.config.get("pause_during_render", True):
                     if self.tray_icon:
                         self.tray_icon.title = f"DarkBooster — Modo Render + Prioridade Alta ({', '.join(render_apps[:2])})"
@@ -903,7 +1251,7 @@ class DarkStudioController:
                 threshold_gb = float(self.config.get("ssd_alert_threshold_gb", 25.0))
 
                 if self.tray_icon:
-                    self.tray_icon.title = f"DarkStudio — SSD Livre: {free_gb:.1f} GB ({100 - usage.percent:.0f}%)"
+                    self.tray_icon.title = f"DarkBooster — SSD: {free_gb:.1f} GB | RAM: {vm_pct:.0f}%"
                     self.tray_icon.icon = create_tray_icon_image(alert=(free_gb < threshold_gb))
 
                 if free_gb < threshold_gb and (time.time() - self.last_alert_time) > 600:
@@ -935,6 +1283,12 @@ if __name__ == "__main__":
         sys.exit(0)
 
     start_tray = "--tray" in sys.argv
+    if "--wait-port" in sys.argv:
+        # Reopened as administrator: give the previous instance time to leave the port
+        for _ in range(40):
+            if not is_port_in_use(PORT):
+                break
+            time.sleep(0.25)
     if is_port_in_use(PORT):
         if not start_tray:
             open_native_app_window()

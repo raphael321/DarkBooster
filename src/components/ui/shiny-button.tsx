@@ -207,14 +207,14 @@ export function ShinyButton({
       box-shadow: inset 0 -1ex 2rem 4px var(--gleam-accent);
       opacity: 0;
       transition: opacity var(--transition);
-      animation: calc(var(--duration) * 1.5) breathe-${instanceId} linear infinite;
+      animation: calc(var(--duration) * 1.5) breathe-${instanceId} linear infinite paused;
     }
 
     .${scope},
     .${scope}::before,
     .${scope}::after {
       animation:
-        var(--animation) var(--duration),
+        var(--animation) var(--duration) paused,
         var(--animation) calc(var(--duration) / 0.4) reverse paused;
       animation-composition: add;
     }
@@ -227,7 +227,8 @@ export function ShinyButton({
 
     .${scope}:is(:hover, :focus-visible),
     .${scope}:is(:hover, :focus-visible)::before,
-    .${scope}:is(:hover, :focus-visible)::after {
+    .${scope}:is(:hover, :focus-visible)::after,
+    .${scope}:is(:hover, :focus-visible) span::before {
       animation-play-state: running;
     }
 
