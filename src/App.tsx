@@ -128,8 +128,48 @@ interface ProcessDetail {
   pid: number;
   name: string;
   exe: string;
+  status?: string;
   ram_mb: number;
   rss_bytes: number;
+}
+
+interface KernelMemoryXray {
+  phys_total_gb: number;
+  phys_used_gb: number;
+  phys_avail_gb: number;
+  percent_used: number;
+  system_cache_gb: number;
+  kernel_total_gb: number;
+  kernel_paged_gb: number;
+  kernel_nonpaged_gb: number;
+  commit_used_gb: number;
+  commit_limit_gb: number;
+  commit_peak_gb: number;
+  process_count: number;
+  thread_count: number;
+  handle_count: number;
+  vm_ram_mb: number;
+  vm_pids: number[];
+  is_admin: boolean;
+}
+
+interface ZombieEntry {
+  name: string;
+  name_low: string;
+  pids: number[];
+  count: number;
+  rss_bytes: number;
+  ram_mb: number;
+  has_window: boolean;
+  is_blacklisted: boolean;
+  is_frozen: boolean;
+  is_vm: boolean;
+  reason: string;
+}
+
+interface DiskShortcut {
+  label: string;
+  path: string;
 }
 
 interface TelemetryData {
@@ -424,10 +464,21 @@ export default function App() {
   const [inspectorSelected, setInspectorSelected] = useState<Record<string, boolean>>({});
   const [inspectorLoading, setInspectorLoading] = useState(false);
 
-  // Process Inspector Modal (when clicking on RAM card or any App in the RAM list)
+  // v3.0 Kernel Memory X-Ray, Zombie Hunter & Full-Access Disk State
+  const [memoryXray, setMemoryXray] = useState<KernelMemoryXray | null>(null);
+  const [zombiesList, setZombiesList] = useState<ZombieEntry[]>([]);
+  const [heavyAppsList, setHeavyAppsList] = useState<ZombieEntry[]>([]);
+  const [zombiesTotalMb, setZombiesTotalMb] = useState(0);
+  const [diskShortcuts, setDiskShortcuts] = useState<DiskShortcut[]>([]);
+  const [autoRamPurgeEnabled, setAutoRamPurgeEnabled] = useState(true);
+  const [autoRamPurgePct, setAutoRamPurgePct] = useState(78);
+  const [autoZombieGuard, setAutoZombieGuard] = useState(false);
+
+  // Process Inspector Modal (Full Access: .exe, PIDs, status & open files on disk!)
   const [procInspector, setProcInspector] = useState<{
     proc: RamProcess;
     details: ProcessDetail[];
+    open_files: { path: string; pid: number }[];
     loading: boolean;
   } | null>(null);
 
@@ -582,6 +633,121 @@ export default function App() {
     }
   };
 
+  const fetchMemoryXray = async () => {
+    try {
+      const res = await fetch("/api/memory-xray");
+      if (!res.ok) return;
+      const data = await res.json();
+      setMemoryXray(data.xray || null);
+      setZombiesList(data.zombies || []);
+      setHeavyAppsList(data.heavy_apps || []);
+      setZombiesTotalMb(data.zombies_total_mb || 0);
+      setDiskShortcuts(data.disk_shortcuts || []);
+      if (data.guard) {
+        setAutoRamPurgeEnabled(Boolean(data.guard.auto_ram_purge_enabled));
+        setAutoRamPurgePct(Number(data.guard.auto_ram_purge_pct || 78));
+        setAutoZombieGuard(Boolean(data.guard.auto_zombie_guard));
+      }
+    } catch {}
+  };
+
+  const handleSuperRamBoost = async () => {
+    setBusyMessage("Executando Super Purge de Kernel (Standby List + Cache + Working Sets)...");
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 9000);
+      const res = await fetch("/api/super-ram-boost", { method: "POST", signal: ctrl.signal });
+      clearTimeout(t);
+      const data = await res.json();
+      setBusyMessage(null);
+      showToast(data.title || "⚡ Super Purge Concluído", data.message);
+      fetchTelemetry();
+      fetchMemoryXray();
+    } catch {
+      setBusyMessage(null);
+      fetchTelemetry();
+      fetchMemoryXray();
+    }
+  };
+
+  const handleExterminateZombies = async () => {
+    setBusyMessage("Caçando e exterminando processos zumbis + limpando Kernel...");
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 10000);
+      const res = await fetch("/api/exterminate-zombies", { method: "POST", signal: ctrl.signal });
+      clearTimeout(t);
+      const data = await res.json();
+      setBusyMessage(null);
+      showToast(data.title || "🧟 Zumbis Exterminados!", data.message);
+      fetchTelemetry();
+      fetchMemoryXray();
+    } catch {
+      setBusyMessage(null);
+      fetchTelemetry();
+      fetchMemoryXray();
+    }
+  };
+
+  const handleProcessAction = async (payload: Record<string, unknown>, busyText?: string) => {
+    if (busyText) setBusyMessage(busyText);
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 7000);
+      const res = await fetch("/api/process-action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      clearTimeout(t);
+      const data = await res.json();
+      setBusyMessage(null);
+      if (payload.action === "kill_tree") setProcInspector(null);
+      showToast(data.title || "✅ Concluído", data.message);
+      fetchTelemetry();
+      fetchMemoryXray();
+    } catch {
+      setBusyMessage(null);
+      fetchTelemetry();
+      fetchMemoryXray();
+    }
+  };
+
+  const handleForceDelete = async (targetPath: string, title: string) => {
+    setBusyMessage(`Desbloqueando processos e forçando exclusão de ${title}...`);
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 15000);
+      const res = await fetch("/api/force-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(t);
+      const data = await res.json();
+      setBusyMessage(null);
+      showToast(data.title || "🔓 Exclusão Forçada", data.message);
+      if (inspector) {
+        openPathsInspector(
+          inspector.title,
+          inspector.subtitle,
+          inspector.paths,
+          inspector.history,
+          inspector.customActionLabel,
+          inspector.customActionKey,
+        );
+      }
+      fetchTelemetry();
+      fetchPermissionItems();
+    } catch {
+      setBusyMessage(null);
+      showToast("Aviso", "Operação de desbloqueio finalizada.");
+      fetchTelemetry();
+    }
+  };
+
   useEffect(() => {
     fetchTelemetry().then(() => {
       fetch("/api/telemetry")
@@ -599,6 +765,7 @@ export default function App() {
     fetchSafeCategories();
     fetchPermissionItems();
     fetchRamProcesses();
+    fetchMemoryXray();
     checkForUpdates(false);
 
     const timer = setInterval(fetchTelemetry, 4500);
@@ -691,19 +858,24 @@ export default function App() {
     );
   };
 
-  // Open the Process Inspector when clicking any RAM process card
+  // Open the Full-Access Process Inspector (.exe, PIDs, status & open files on disk!)
   const openProcessInspector = async (proc: RamProcess) => {
-    setProcInspector({ proc, details: [], loading: true });
+    setProcInspector({ proc, details: [], open_files: [], loading: true });
     try {
       const res = await fetch("/api/inspect-process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pids: proc.pids }),
       });
-      const data: { details: ProcessDetail[] } = await res.json();
-      setProcInspector({ proc, details: data.details, loading: false });
+      const data: { details: ProcessDetail[]; open_files?: { path: string; pid: number }[] } = await res.json();
+      setProcInspector({
+        proc,
+        details: data.details || [],
+        open_files: data.open_files || [],
+        loading: false,
+      });
     } catch {
-      setProcInspector({ proc, details: [], loading: false });
+      setProcInspector({ proc, details: [], open_files: [], loading: false });
     }
   };
 
@@ -1221,14 +1393,18 @@ export default function App() {
             onClick={() => setActiveTab("perm")}
           />
           <ShinyButton
-            label="SSD • RAM • GPU"
+            label="🧠 RAM & Zumbis"
             fillColor={activeTab === "hw" ? "#072029" : "#0b0a09"}
             accentColor="#06b6d4"
             accentSoftColor="#67e8f9"
             cornerRadius={28}
             arcWidth={activeTab === "hw" ? 16 : 4}
             className="!py-2.5 !px-4 !text-xs"
-            onClick={() => setActiveTab("hw")}
+            onClick={() => {
+              setActiveTab("hw");
+              fetchMemoryXray();
+              fetchTelemetry();
+            }}
           />
           <ShinyButton
             label="🎮 PC & Gamer"
@@ -1852,7 +2028,26 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 max-h-[58vh] overflow-y-auto pr-1">
+            {/* Full-Access Disk Explorer Shortcuts (Acesso Total a Qualquer Pasta do PC) */}
+            {diskShortcuts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pb-1">
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-cyan-300 mr-1">
+                  💻 Acesso Total ao Disco:
+                </span>
+                {diskShortcuts.map((ds) => (
+                  <button
+                    key={ds.path}
+                    type="button"
+                    onClick={() => openPathsInspector(ds.label, ds.path, [ds.path])}
+                    className="rounded-xl bg-cyan-500/10 hover:bg-cyan-500/25 border border-cyan-500/35 px-2.5 py-1 text-[11px] font-bold text-cyan-100 transition-colors cursor-pointer"
+                  >
+                    {ds.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 max-h-[54vh] overflow-y-auto pr-1">
               {permissionItems
                 .filter((item) => (!onlyOldFilter ? true : !!item.is_old))
                 .map((item) => {

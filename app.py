@@ -472,6 +472,29 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
             self._send_json(updater.check_for_updates())
             return
 
+        if path == "/api/memory-xray":
+            cfg = scanner.load_config()
+            blacklist = cfg.get("zombie_blacklist", [])
+            xray = opt.get_kernel_memory_xray()
+            scan = opt.scan_zombies_and_hogs(blacklist)
+            self._send_json(
+                {
+                    "xray": xray,
+                    "zombies": scan["zombies"],
+                    "heavy_apps": scan["heavy_apps"],
+                    "zombies_total_mb": scan["zombies_total_mb"],
+                    "heavy_total_mb": scan["heavy_total_mb"],
+                    "disk_shortcuts": scanner.get_full_disk_shortcuts(),
+                    "guard": {
+                        "auto_ram_purge_enabled": bool(cfg.get("auto_ram_purge_enabled", True)),
+                        "auto_ram_purge_pct": int(cfg.get("auto_ram_purge_pct", 78)),
+                        "auto_zombie_guard": bool(cfg.get("auto_zombie_guard", False)),
+                        "zombie_blacklist": blacklist,
+                    },
+                }
+            )
+            return
+
         return super().do_GET()
 
     def do_POST(self):
@@ -529,8 +552,125 @@ class DarkStudioAPIHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/inspect-process":
             pids = body.get("pids", [])
-            details = opt.inspect_process_details(pids)
-            self._send_json({"details": details})
+            full = opt.inspect_process_full_access(pids)
+            self._send_json(full)
+            return
+
+        if path == "/api/super-ram-boost":
+            res = opt.super_kernel_ram_purge()
+            self._send_json(res)
+            return
+
+        if path == "/api/exterminate-zombies":
+            cfg = scanner.load_config()
+            res = opt.exterminate_all_zombies(cfg.get("zombie_blacklist", []), blacklist_only=False)
+            self._send_json(
+                {
+                    "ok": True,
+                    "title": "🧟 Zumbis Exterminados!",
+                    "message": (
+                        f"Encerrados {res['killed_count']} processos zumbis ({', '.join(res['names_killed'][:5])}) "
+                        f"| ~{res['freed_mb']:.0f} MB recuperados | {res['available_gb']} GB livres!"
+                        if res["killed_count"] > 0
+                        else f"Nenhum zumbi extra na fila. Kernel Purge deixou {res['available_gb']} GB livres!"
+                    ),
+                    **res,
+                }
+            )
+            return
+
+        if path == "/api/process-action":
+            action = body.get("action", "")
+            pids = body.get("pids", [])
+            name = body.get("name", "")
+
+            if action == "freeze":
+                cnt, freed_mb = opt.freeze_process_group(pids, name)
+                self._send_json(
+                    {
+                        "ok": cnt > 0,
+                        "title": "❄️ App Congelado (Abas Preservadas!)",
+                        "message": f"{name}: {cnt} instância(s) pausadas (0% CPU) e ~{freed_mb} MB devolvidos à RAM!",
+                    }
+                )
+                return
+
+            if action == "unfreeze":
+                cnt = opt.unfreeze_process_group(pids, name)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "title": "▶️ App Descongelado",
+                        "message": f"{name}: {cnt} instância(s) retomadas normalmente!",
+                    }
+                )
+                return
+
+            if action == "kill_tree":
+                k, freed_mb = opt.kill_process_tree_group(pids, name)
+                self._send_json(
+                    {
+                        "ok": k > 0,
+                        "title": "💀 Árvore de Processos Encerrada",
+                        "message": f"{name}: {k} processo(s) mortos (incluindo filhos) | ~{freed_mb} MB liberados!",
+                    }
+                )
+                return
+
+            if action == "shutdown_wsl":
+                ok, msg = opt.shutdown_wsl_vms()
+                self._send_json({"ok": ok, "title": "📦 VM / WSL2 (vmmem)", "message": msg})
+                return
+
+            if action == "toggle_blacklist":
+                cfg = scanner.load_config()
+                bl = list(cfg.get("zombie_blacklist", []))
+                low_map = {x.lower(): x for x in bl}
+                if name.lower() in low_map:
+                    bl.remove(low_map[name.lower()])
+                    msg = f"'{name}' removido da Lista Negra Auto-Kill."
+                else:
+                    bl.append(name)
+                    msg = f"'{name}' adicionado à Lista Negra Auto-Kill (Guarda Anti-Zumbi)!"
+                cfg["zombie_blacklist"] = bl
+                scanner.save_config(cfg)
+                if self.controller:
+                    self.controller.config = cfg
+                self._send_json({"ok": True, "title": "🛡️ Lista Negra Anti-Zumbi", "message": msg, "blacklist": bl})
+                return
+
+            if action == "save_ram_guard":
+                cfg = scanner.load_config()
+                cfg["auto_ram_purge_enabled"] = bool(body.get("auto_ram_purge_enabled", True))
+                cfg["auto_ram_purge_pct"] = max(55, min(95, int(body.get("auto_ram_purge_pct", 78))))
+                cfg["auto_zombie_guard"] = bool(body.get("auto_zombie_guard", False))
+                scanner.save_config(cfg)
+                if self.controller:
+                    self.controller.config = cfg
+                self._send_json(
+                    {
+                        "ok": True,
+                        "title": "🛡️ Guarda Anti-Zumbi & Auto-RAM Salvo",
+                        "message": f"Auto-Purge > {cfg['auto_ram_purge_pct']}% RAM: {'ATIVO' if cfg['auto_ram_purge_enabled'] else 'Desligado'} | Guarda Auto-Kill: {'ATIVO' if cfg['auto_zombie_guard'] else 'Desligado'}.",
+                    }
+                )
+                return
+
+            self._send_json({"ok": False, "title": "Aviso", "message": "Ação desconhecida."})
+            return
+
+        if path == "/api/force-delete":
+            target = body.get("path", "")
+            ok, msg, freed = opt.force_unlock_and_delete(target)
+            self._send_json(
+                {
+                    "ok": ok,
+                    "title": "🔓 Exclusão Forçada" if ok else "⚠️ Bloqueado",
+                    "message": msg,
+                    "freed_bytes": freed,
+                    "freed_str": scanner.format_size(freed),
+                }
+            )
             return
 
         if path == "/api/system-tool":
@@ -857,11 +997,11 @@ class DarkStudioController:
 
     def _tray_quick_ram_boost(self, icon=None, item=None):
         killed, k_mb = opt.kill_orphan_render_workers()
-        res = opt.optimize_system_ram()
-        msg = f"RAM Liberada: ~{res['freed_mb'] + k_mb:.0f} MB | Disponível: {res['available_gb']} GB"
+        res = opt.super_kernel_ram_purge()
+        msg = res["message"]
         if killed:
-            msg += f" ({killed} processos headless zumbis encerrados)"
-        self.notify_tray("⚡ Boost de RAM Concluído", msg)
+            msg = f"({killed} headless zumbis fechados) " + msg
+        self.notify_tray(res["title"], msg)
         opt.trim_self_memory()
 
     def _tray_quick_safe_clean(self, icon=None, item=None):
@@ -884,6 +1024,7 @@ class DarkStudioController:
         os._exit(0)
 
     def _background_monitor_loop(self):
+        last_ram_purge = 0.0
         while self.running:
             try:
                 interval = max(25, int(self.config.get("check_interval_seconds", 60)))
@@ -893,6 +1034,23 @@ class DarkStudioController:
                 rendering, render_apps = opt.is_rendering_active()
                 if self.config.get("auto_render_priority", True):
                     opt.apply_render_priority_boost(enable=True)
+
+                # v3.0 Auto-Zombie Guard (silently kills user-blacklisted zombies if they respawn)
+                if self.config.get("auto_zombie_guard", False):
+                    opt.exterminate_all_zombies(self.config.get("zombie_blacklist", []), blacklist_only=True)
+
+                # v3.0 Auto-RAM Kernel Purge (prevents 27GB/32GB invisible Standby bloat!)
+                vm_pct = psutil.virtual_memory().percent
+                ram_limit = int(self.config.get("auto_ram_purge_pct", 78))
+                if (
+                    self.config.get("auto_ram_purge_enabled", True)
+                    and vm_pct >= ram_limit
+                    and not rendering
+                    and (time.time() - last_ram_purge) > 180
+                ):
+                    last_ram_purge = time.time()
+                    opt.super_kernel_ram_purge()
+
                 if rendering and self.config.get("pause_during_render", True):
                     if self.tray_icon:
                         self.tray_icon.title = f"DarkBooster — Modo Render + Prioridade Alta ({', '.join(render_apps[:2])})"
@@ -903,7 +1061,7 @@ class DarkStudioController:
                 threshold_gb = float(self.config.get("ssd_alert_threshold_gb", 25.0))
 
                 if self.tray_icon:
-                    self.tray_icon.title = f"DarkStudio — SSD Livre: {free_gb:.1f} GB ({100 - usage.percent:.0f}%)"
+                    self.tray_icon.title = f"DarkBooster — SSD: {free_gb:.1f} GB | RAM: {vm_pct:.0f}%"
                     self.tray_icon.icon = create_tray_icon_image(alert=(free_gb < threshold_gb))
 
                 if free_gb < threshold_gb and (time.time() - self.last_alert_time) > 600:

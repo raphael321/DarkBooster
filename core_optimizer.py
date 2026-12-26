@@ -1,6 +1,7 @@
 import ctypes
 from ctypes import wintypes
 import gc
+import json
 import os
 import subprocess
 import time
@@ -1156,3 +1157,699 @@ def set_power_thermal_mode(mode_id: str) -> tuple[bool, str]:
         return True, msg
     except Exception as e:
         return False, str(e)
+
+
+# =============================================================================
+# v3.0 KERNEL MEMORY ENGINE (STANDBY LIST PURGE), ZOMBIE HUNTER, FREEZE & FILE UNLOCKER
+# =============================================================================
+import json as _json
+
+_frozen_process_names: set[str] = set()
+
+ZOMBIE_KNOWN_LEECHES = {
+    "widgetboard.exe": "Widget Windows 11",
+    "widgets.exe": "Widget Windows 11",
+    "systemsettings.exe": "App UWP Suspenso",
+    "nvidia overlay.exe": "Overlay NVIDIA",
+    "nitrosense.exe": "Acer NitroSense (Pesado)",
+    "searchhost.exe": "Busca Bing / Indexador",
+    "whatsapp.root.exe": "WhatsApp em 2º Plano",
+    "microsoftedgeupdate.exe": "Updater em 2º Plano",
+    "adobeipcbroker.exe": "Adobe Background",
+    "ccxprocess.exe": "Adobe Creative Cloud",
+    "coresync.exe": "Adobe Sync",
+    "epicwebhelper.exe": "Epic Launcher Web",
+    "steamwebhelper.exe": "Steam Web Helper",
+    "riotclientservices.exe": "Riot Client 2º Plano",
+    "riotclientux.exe": "Riot Client UI",
+    "chrome-headless-shell.exe": "Worker Headless Zumbi",
+    "phoneexperiencehost.exe": "Vincular ao Celular",
+    "xboxpcapp.exe": "Xbox App 2º Plano",
+    "gamebar.exe": "Xbox Game Bar",
+    "onedrive.exe": "OneDrive Sync",
+    "filecoauth.exe": "OneDrive CoAuth",
+}
+
+VM_MEMORY_NAMES = {
+    "vmmem",
+    "vmmemwsl",
+    "vmmem.exe",
+    "vmwp.exe",
+    "virtualboxvm.exe",
+}
+
+ORPHAN_SHELL_NAMES = {
+    "powershell.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "openconsole.exe",
+}
+
+
+class _PERFORMANCE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("CommitTotal", ctypes.c_size_t),
+        ("CommitLimit", ctypes.c_size_t),
+        ("CommitPeak", ctypes.c_size_t),
+        ("PhysicalTotal", ctypes.c_size_t),
+        ("PhysicalAvailable", ctypes.c_size_t),
+        ("SystemCache", ctypes.c_size_t),
+        ("KernelTotal", ctypes.c_size_t),
+        ("KernelPaged", ctypes.c_size_t),
+        ("KernelNonpaged", ctypes.c_size_t),
+        ("PageSize", ctypes.c_size_t),
+        ("HandleCount", wintypes.DWORD),
+        ("ProcessCount", wintypes.DWORD),
+        ("ThreadCount", wintypes.DWORD),
+    ]
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _LUID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Luid", _LUID), ("Attributes", wintypes.DWORD)]
+
+
+class _TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", _LUID_AND_ATTRIBUTES * 1)]
+
+
+def _enable_nt_privilege(priv_name: str) -> bool:
+    """Enables a Windows NT token privilege (e.g. SeProfileSingleProcessPrivilege, SeIncreaseQuotaPrivilege)."""
+    try:
+        TOKEN_ADJUST_PRIVILEGES = 0x0020
+        TOKEN_QUERY = 0x0008
+        SE_PRIVILEGE_ENABLED = 0x00000002
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_LUID)]
+        advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+        advapi32.AdjustTokenPrivileges.argtypes = [
+            wintypes.HANDLE,
+            wintypes.BOOL,
+            ctypes.POINTER(_TOKEN_PRIVILEGES),
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        h_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(h_token)):
+            return False
+        try:
+            luid = _LUID()
+            if not advapi32.LookupPrivilegeValueW(None, priv_name, ctypes.byref(luid)):
+                return False
+            tp = _TOKEN_PRIVILEGES()
+            tp.PrivilegeCount = 1
+            tp.Privileges[0].Luid = luid
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+            advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), ctypes.sizeof(tp), None, None)
+            return ctypes.get_last_error() == 0
+        finally:
+            kernel32.CloseHandle(h_token)
+    except Exception:
+        return False
+
+
+def _get_protected_self_pids() -> set[int]:
+    """Returns PIDs of DarkBooster itself and its parent/child chain so we never freeze or kill ourselves."""
+    protected = {0, 4, os.getpid()}
+    try:
+        me = psutil.Process(os.getpid())
+        for anc in me.parents():
+            protected.add(anc.pid)
+        for ch in me.children(recursive=True):
+            protected.add(ch.pid)
+    except Exception:
+        pass
+    # Also protect any other running DarkBooster native window pythonw process
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            nl = (p.info.get("name") or "").lower()
+            if nl in ("pythonw.exe", "python.exe"):
+                cmd = " ".join(p.info.get("cmdline") or []).lower()
+                if "limpeza\\app.py" in cmd or "darkbooster" in cmd:
+                    protected.add(p.info["pid"])
+                    for ch in p.children(recursive=True):
+                        protected.add(ch.pid)
+        except Exception:
+            pass
+    return protected
+
+
+def get_kernel_memory_xray() -> dict:
+    """
+    Uses Win32 psapi.GetPerformanceInfo to expose the EXACT hidden RAM breakdown
+    that Windows Task Manager hides: System Cache / Standby List, Kernel Paged/Non-Paged Pools,
+    Commit Charge, Handles, and Hyper-V/WSL VM allocations (vmmem/vmwp).
+    """
+    pi = _PERFORMANCE_INFORMATION()
+    pi.cb = ctypes.sizeof(pi)
+    ps = 4096
+    gb = 1024 ** 3
+    try:
+        ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb)
+        ps = pi.PageSize or 4096
+    except Exception:
+        pass
+
+    vm = psutil.virtual_memory()
+    phys_total = round((pi.PhysicalTotal * ps / gb) if pi.PhysicalTotal else (vm.total / gb), 2)
+    phys_avail = round((pi.PhysicalAvailable * ps / gb) if pi.PhysicalAvailable else (vm.available / gb), 2)
+    phys_used = round(max(0.0, phys_total - phys_avail), 2)
+    sys_cache = round((pi.SystemCache * ps / gb), 2)
+    k_total = round((pi.KernelTotal * ps / gb), 2)
+    k_paged = round((pi.KernelPaged * ps / gb), 2)
+    k_nonpaged = round((pi.KernelNonpaged * ps / gb), 2)
+    commit_used = round((pi.CommitTotal * ps / gb), 2)
+    commit_limit = round((pi.CommitLimit * ps / gb), 2)
+    commit_peak = round((pi.CommitPeak * ps / gb), 2)
+
+    vm_rss = 0
+    vm_pids = []
+    for p in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            nl = (p.info.get("name") or "").lower()
+            if nl in VM_MEMORY_NAMES:
+                vm_pids.append(p.info["pid"])
+                if p.info.get("memory_info"):
+                    vm_rss += p.info["memory_info"].rss
+        except Exception:
+            pass
+
+    return {
+        "phys_total_gb": phys_total,
+        "phys_used_gb": phys_used,
+        "phys_avail_gb": phys_avail,
+        "percent_used": round(vm.percent, 1),
+        "system_cache_gb": sys_cache,
+        "kernel_total_gb": k_total,
+        "kernel_paged_gb": k_paged,
+        "kernel_nonpaged_gb": k_nonpaged,
+        "commit_used_gb": commit_used,
+        "commit_limit_gb": commit_limit,
+        "commit_peak_gb": commit_peak,
+        "process_count": int(pi.ProcessCount),
+        "thread_count": int(pi.ThreadCount),
+        "handle_count": int(pi.HandleCount),
+        "vm_ram_mb": round(vm_rss / (1024 * 1024), 1),
+        "vm_pids": vm_pids,
+        "is_admin": is_user_admin(),
+    }
+
+
+def super_kernel_ram_purge() -> dict:
+    """
+    True Windows Kernel-level Memory Purge (RAMMap / ISLC engine):
+    1. Enables SeProfileSingleProcessPrivilege & SeIncreaseQuotaPrivilege
+    2. Calls ntdll.NtSetSystemInformation(SystemMemoryListInformation=80):
+       - MemoryEmptyWorkingSets (2)
+       - MemoryFlushModifiedList (3)
+       - MemoryPurgeStandbyList (4)  <-- Reclaims GBs of invisible Standby/Cache RAM!
+       - MemoryPurgeLowPriorityStandbyList (5)
+    3. Flushes System File Cache via kernel32.SetSystemFileCacheSize(-1, -1, 0)
+    4. Also runs user-mode EmptyWorkingSet across top apps (<1.2s budget).
+    """
+    before = get_kernel_memory_xray()
+    kernel_ops_ok = []
+
+    _enable_nt_privilege("SeProfileSingleProcessPrivilege")
+    _enable_nt_privilege("SeIncreaseQuotaPrivilege")
+    _enable_nt_privilege("SeDebugPrivilege")
+
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtSetSystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+        ntdll.NtSetSystemInformation.restype = ctypes.c_long
+
+        SystemMemoryListInformation = 80
+        for cmd, label in [
+            (2, "WorkingSets"),
+            (3, "ModifiedList"),
+            (4, "StandbyList"),
+            (5, "LowPriStandby"),
+        ]:
+            val = ctypes.c_int(cmd)
+            status = ntdll.NtSetSystemInformation(SystemMemoryListInformation, ctypes.byref(val), ctypes.sizeof(val))
+            if status == 0:
+                kernel_ops_ok.append(label)
+
+        # Memory Combine (deduplicate identical RAM pages across processes)
+        class _MEM_COMBINE(ctypes.Structure):
+            _fields_ = [("Handle", wintypes.HANDLE), ("PagesCombined", ctypes.c_size_t), ("Flags", wintypes.ULONG)]
+
+        mc = _MEM_COMBINE()
+        if ntdll.NtSetSystemInformation(130, ctypes.byref(mc), ctypes.sizeof(mc)) == 0:
+            kernel_ops_ok.append("Combine")
+    except Exception:
+        pass
+
+    # Flush Windows System File Cache
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetSystemFileCacheSize.argtypes = [ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+        kernel32.SetSystemFileCacheSize.restype = wintypes.BOOL
+        if kernel32.SetSystemFileCacheSize(ctypes.c_size_t(-1), ctypes.c_size_t(-1), 0):
+            kernel_ops_ok.append("FileCache")
+    except Exception:
+        pass
+
+    # Always combine with fast user-mode working set trim on top processes
+    user_res = optimize_system_ram()
+    time.sleep(0.15)
+    after = get_kernel_memory_xray()
+
+    ram_freed_mb = round(max(0.0, (after["phys_avail_gb"] - before["phys_avail_gb"]) * 1024.0), 1)
+    cache_freed_gb = round(max(0.0, before["system_cache_gb"] - after["system_cache_gb"]), 2)
+    standby_purged = "StandbyList" in kernel_ops_ok
+
+    if standby_purged:
+        msg = (
+            f"Kernel Purge concluído ({', '.join(kernel_ops_ok)})! "
+            f"RAM livre agora: {after['phys_avail_gb']} GB (+{ram_freed_mb:.0f} MB) | "
+            f"Cache Invisível: {before['system_cache_gb']} GB → {after['system_cache_gb']} GB."
+        )
+    else:
+        msg = (
+            f"Otimizados {user_res['trimmed_processes']} apps (~{max(ram_freed_mb, user_res['freed_mb']):.0f} MB liberados | "
+            f"{after['phys_avail_gb']} GB livres). 💡 Dica: Ative o 'Modo Admin' no topo para zerar também os "
+            f"{after['system_cache_gb']} GB de Standby List do Kernel!"
+        )
+
+    return {
+        "title": "⚡ Super Purge de Kernel Concluído!" if standby_purged else "🧠 Boost de RAM Concluído",
+        "message": msg,
+        "standby_purged": standby_purged,
+        "kernel_ops": kernel_ops_ok,
+        "freed_mb": max(ram_freed_mb, user_res["freed_mb"]),
+        "cache_before_gb": before["system_cache_gb"],
+        "cache_after_gb": after["system_cache_gb"],
+        "cache_freed_gb": cache_freed_gb,
+        "available_gb": after["phys_avail_gb"],
+    }
+
+
+def scan_zombies_and_hogs(blacklist: list[str] | None = None) -> dict:
+    """
+    Classifies ALL running processes into:
+    - zombies: Suspended UWP apps, background bloatware/overlays, orphan terminals, headless workers, VMs, and blacklisted apps.
+    - heavy_apps: Active user apps (Opera, Chrome, Claude, Node, Discord, etc.) that can be Frozen (0% CPU, -80% RAM) or Tree-Killed.
+    """
+    bl_set = {x.lower() for x in (blacklist or [])}
+    protected_pids = _get_protected_self_pids()
+
+    # Find PIDs with visible top-level windows
+    visible_pids = set()
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd, lparam):
+            if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                visible_pids.add(pid.value)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+    except Exception:
+        pass
+
+    grouped = {}
+    for p in psutil.process_iter(["pid", "name", "memory_info", "status"]):
+        try:
+            pid = p.info["pid"]
+            if pid in protected_pids:
+                continue
+            name = p.info.get("name") or "Unknown"
+            nl = name.lower()
+            if nl in PROTECTED_SYSTEM_PROCESSES and nl not in bl_set and nl not in ZOMBIE_KNOWN_LEECHES:
+                continue
+            if nl in ("msedgewebview2.exe", "pythonw.exe", "python.exe") and nl not in bl_set:
+                # Keep our own stack safe unless explicitly blacklisted
+                pass
+
+            rss = p.info["memory_info"].rss if p.info.get("memory_info") else 0
+            status = (p.info.get("status") or "").lower()
+            is_susp = status in ("stopped", "suspended")
+
+            if nl not in grouped:
+                grouped[nl] = {
+                    "name": name,
+                    "name_low": nl,
+                    "pids": [],
+                    "rss_bytes": 0,
+                    "has_window": False,
+                    "suspended_count": 0,
+                    "is_blacklisted": nl in bl_set,
+                    "is_frozen": nl in _frozen_process_names,
+                }
+            g = grouped[nl]
+            g["pids"].append(pid)
+            g["rss_bytes"] += rss
+            if pid in visible_pids:
+                g["has_window"] = True
+            if is_susp:
+                g["suspended_count"] += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    zombies = []
+    heavy_apps = []
+
+    for nl, g in grouped.items():
+        ram_mb = round(g["rss_bytes"] / (1024 * 1024), 1)
+        count = len(g["pids"])
+        if ram_mb < 15.0 and not g["is_blacklisted"] and g["suspended_count"] == 0:
+            continue
+
+        reason = None
+        is_vm = nl in VM_MEMORY_NAMES
+        if g["is_blacklisted"]:
+            reason = "🛡️ Na Lista Negra (Auto-Kill)"
+        elif is_vm:
+            reason = "📦 Memória VM / WSL / Hyper-V"
+        elif nl in ZOMBIE_KNOWN_LEECHES:
+            reason = f"🧟 {ZOMBIE_KNOWN_LEECHES[nl]}"
+        elif g["suspended_count"] == count and not g["is_frozen"]:
+            reason = "💤 App UWP Suspenso na RAM"
+        elif nl in ORPHAN_SHELL_NAMES and not g["has_window"] and count >= 2:
+            reason = f"👻 {count}x Terminais Ocultos em 2º Plano"
+
+        entry = {
+            "name": g["name"],
+            "name_low": nl,
+            "pids": g["pids"],
+            "count": count,
+            "rss_bytes": g["rss_bytes"],
+            "ram_mb": ram_mb,
+            "has_window": g["has_window"],
+            "is_blacklisted": g["is_blacklisted"],
+            "is_frozen": g["is_frozen"] or (g["suspended_count"] == count and g["is_frozen"]),
+            "is_vm": is_vm,
+            "reason": reason or ("❄️ Congelado (0% CPU)" if g["is_frozen"] else "⚡ App Ativo"),
+        }
+
+        if reason is not None:
+            zombies.append(entry)
+        elif ram_mb >= 40.0 or g["is_frozen"]:
+            heavy_apps.append(entry)
+
+    zombies.sort(key=lambda x: x["rss_bytes"], reverse=True)
+    heavy_apps.sort(key=lambda x: x["rss_bytes"], reverse=True)
+
+    return {
+        "zombies": zombies[:20],
+        "heavy_apps": heavy_apps[:16],
+        "zombies_total_mb": round(sum(z["ram_mb"] for z in zombies), 1),
+        "heavy_total_mb": round(sum(h["ram_mb"] for h in heavy_apps), 1),
+    }
+
+
+def freeze_process_group(pids: list[int], name: str = "") -> tuple[int, float]:
+    """Suspends every PID in the group (0% CPU) and flushes their Working Set (-70~90% RAM) without closing tabs!"""
+    protected = _get_protected_self_pids()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+    psapi.EmptyWorkingSet.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    before_rss = 0
+    after_rss = 0
+    frozen_cnt = 0
+    for pid in pids:
+        if pid in protected:
+            continue
+        try:
+            p = psutil.Process(pid)
+            before_rss += p.memory_info().rss
+            p.suspend()
+            h = kernel32.OpenProcess(0x1000 | 0x0100, False, pid)
+            if h:
+                try:
+                    psapi.EmptyWorkingSet(h)
+                finally:
+                    kernel32.CloseHandle(h)
+            after_rss += p.memory_info().rss
+            frozen_cnt += 1
+        except Exception:
+            pass
+
+    if frozen_cnt > 0 and name:
+        _frozen_process_names.add(name.lower())
+    freed_mb = round(max(0, before_rss - after_rss) / (1024 * 1024), 1)
+    return frozen_cnt, freed_mb
+
+
+def unfreeze_process_group(pids: list[int], name: str = "") -> int:
+    """Resumes all previously frozen PIDs in the group."""
+    resumed = 0
+    for pid in pids:
+        try:
+            psutil.Process(pid).resume()
+            resumed += 1
+        except Exception:
+            pass
+    if name:
+        _frozen_process_names.discard(name.lower())
+    return resumed
+
+
+def kill_process_tree_group(pids: list[int], name: str = "") -> tuple[int, float]:
+    """Kills a group of PIDs AND all their child processes recursively so multi-process zombies die completely."""
+    protected = _get_protected_self_pids()
+    all_targets = {}
+    for pid in pids:
+        if pid in protected:
+            continue
+        try:
+            p = psutil.Process(pid)
+            all_targets[p.pid] = p
+            for ch in p.children(recursive=True):
+                if ch.pid not in protected:
+                    all_targets[ch.pid] = ch
+        except Exception:
+            pass
+
+    freed = 0
+    killed = 0
+    for pid, p in all_targets.items():
+        try:
+            freed += p.memory_info().rss
+            p.terminate()
+            killed += 1
+        except Exception:
+            pass
+
+    # Force kill survivors after 250ms
+    _, alive = psutil.wait_procs(list(all_targets.values()), timeout=0.25)
+    for p in alive:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+    if name:
+        _frozen_process_names.discard(name.lower())
+    return killed, round(freed / (1024 * 1024), 1)
+
+
+def shutdown_wsl_vms() -> tuple[bool, str]:
+    """Cleanly shuts down WSL2 / Hyper-V background VMs (vmmem / vmmemWSL) to reclaim GBs of hidden RAM."""
+    try:
+        subprocess.run(["wsl", "--shutdown"], capture_output=True, timeout=6, creationflags=CREATE_NO_WINDOW)
+        return True, "WSL2 / vmmem encerrado com segurança — RAM da VM devolvida ao Windows!"
+    except Exception as e:
+        return False, str(e)
+
+
+def exterminate_all_zombies(blacklist: list[str] | None = None, blacklist_only: bool = False) -> dict:
+    """
+    Exterminates detected safe zombies (suspended UWP apps, overlays, bloatware, headless workers,
+    and user-blacklisted apps). Never touches Antigravity, Opera, Chrome, Claude, or system kernel.
+    """
+    scan = scan_zombies_and_hogs(blacklist)
+    killed_total = 0
+    freed_mb = 0.0
+    names_killed = []
+
+    for z in scan["zombies"]:
+        if z["is_vm"]:
+            continue  # VMs have their own dedicated safe 'wsl --shutdown' button
+        if blacklist_only and not z["is_blacklisted"]:
+            continue
+        if z["name_low"] in ORPHAN_SHELL_NAMES and not z["is_blacklisted"]:
+            continue  # Don't bulk-kill shells unless explicitly clicked or blacklisted
+        k, fmb = kill_process_tree_group(z["pids"], z["name"])
+        if k > 0:
+            killed_total += k
+            freed_mb += fmb
+            names_killed.append(z["name"])
+
+    purge = super_kernel_ram_purge() if not blacklist_only else {"freed_mb": 0.0, "available_gb": get_kernel_memory_xray()["phys_avail_gb"]}
+    return {
+        "killed_count": killed_total,
+        "names_killed": names_killed,
+        "freed_mb": round(freed_mb + purge.get("freed_mb", 0.0), 1),
+        "available_gb": purge.get("available_gb", 0.0),
+    }
+
+
+def inspect_process_full_access(pids: list[int]) -> dict:
+    """
+    Full-Access Process Inspector: returns exe path, cmdline, individual RAM, status,
+    AND open file handles (which files on disk this process is locking right now!).
+    """
+    details = []
+    open_files_set = []
+    seen_files = set()
+
+    for pid in pids[:15]:
+        try:
+            p = psutil.Process(pid)
+            exe = ""
+            try:
+                exe = p.exe()
+            except Exception:
+                pass
+            cmd = ""
+            try:
+                cmd = " ".join(p.cmdline()[:5])
+            except Exception:
+                pass
+            rss = p.memory_info().rss
+            status = p.status()
+            details.append(
+                {
+                    "pid": pid,
+                    "name": p.name(),
+                    "exe": exe or cmd or p.name(),
+                    "status": status,
+                    "ram_mb": round(rss / (1024 * 1024), 1),
+                    "rss_bytes": rss,
+                }
+            )
+            if len(open_files_set) < 40:
+                try:
+                    for of in p.open_files():
+                        fp = of.path
+                        if fp and fp not in seen_files:
+                            seen_files.add(fp)
+                            open_files_set.append({"path": fp, "pid": pid})
+                            if len(open_files_set) >= 40:
+                                break
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    details.sort(key=lambda x: x["rss_bytes"], reverse=True)
+    return {"details": details, "open_files": open_files_set}
+
+
+def find_file_lockers(target_path: str) -> list[dict]:
+    """Scans running user processes to find which process is holding an open handle to target_path."""
+    if not target_path:
+        return []
+    norm_target = os.path.normcase(os.path.abspath(target_path))
+    protected = _get_protected_self_pids()
+    lockers = []
+    seen_pids = set()
+
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            pid = p.info["pid"]
+            if pid in protected or pid in seen_pids:
+                continue
+            nl = (p.info.get("name") or "").lower()
+            if nl in PROTECTED_SYSTEM_PROCESSES:
+                continue
+            for of in p.open_files():
+                of_norm = os.path.normcase(of.path)
+                if of_norm == norm_target or of_norm.startswith(norm_target + os.sep):
+                    seen_pids.add(pid)
+                    lockers.append({"pid": pid, "name": p.info["name"], "file": of.path})
+                    break
+        except Exception:
+            continue
+    return lockers
+
+
+def force_unlock_and_delete(target_path: str) -> tuple[bool, str, int]:
+    """
+    Full-Access Force Deleter:
+    1. Finds and terminates any non-system process locking target_path
+    2. If Admin, takes ownership (takeown) & grants full ACL permission (icacls)
+    3. Removes read-only/hidden attributes and deletes the file or folder completely!
+    """
+    if not target_path or not os.path.exists(target_path):
+        return False, "Arquivo ou pasta não encontrado.", 0
+
+    # Safety guard: NEVER allow force-deleting critical root Windows folders
+    norm = os.path.normcase(os.path.abspath(target_path)).rstrip("\\")
+    forbidden = {
+        "c:",
+        "c:\\windows",
+        "c:\\windows\\system32",
+        "c:\\users",
+        "c:\\program files",
+        "c:\\program files (x86)",
+    }
+    if norm in forbidden:
+        return False, "🛡️ Proteção do Sistema: não é permitido apagar a raiz do Windows!", 0
+
+    lockers = find_file_lockers(target_path)
+    killed_lockers = []
+    if lockers:
+        for lk in lockers:
+            try:
+                psutil.Process(lk["pid"]).kill()
+                killed_lockers.append(lk["name"])
+            except Exception:
+                pass
+        time.sleep(0.25)
+
+    # Clear read-only / system / hidden attributes
+    try:
+        if os.path.isdir(target_path):
+            subprocess.run(["attrib", "-R", "-S", "-H", f"{target_path}\\*", "/S", "/D"], capture_output=True, timeout=6, creationflags=CREATE_NO_WINDOW)
+        else:
+            subprocess.run(["attrib", "-R", "-S", "-H", target_path], capture_output=True, timeout=4, creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        pass
+
+    # If Admin, run takeown + icacls for full NTFS access
+    if is_user_admin():
+        try:
+            if os.path.isdir(target_path):
+                subprocess.run(["takeown", "/f", target_path, "/r", "/d", "y"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(["icacls", target_path, "/grant", "Administrators:F", "/t", "/c", "/q"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+            else:
+                subprocess.run(["takeown", "/f", target_path], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(["icacls", target_path, "/grant", "Administrators:F", "/c", "/q"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            pass
+
+    import core_scanner as _sc
+    freed, deleted, skipped = _sc._delete_tree_best_effort(target_path, delete_root=True)
+    locker_txt = f" (Desbloqueado fechando: {', '.join(set(killed_lockers))})" if killed_lockers else ""
+
+    if not os.path.exists(target_path):
+        return True, f"🔓 Forçado e apagado com sucesso{locker_txt}! Liberados {_sc.format_size(freed)}.", freed
+    if deleted > 0:
+        return True, f"Apagados {deleted} arquivos ({_sc.format_size(freed)}){locker_txt}. {skipped} item(ns) ainda protegidos pelo kernel.", freed
+    return False, f"⚠️ Ainda bloqueado pelo Windows ({skipped} arquivos). Ative o 'Modo Admin' no topo e tente novamente.", 0

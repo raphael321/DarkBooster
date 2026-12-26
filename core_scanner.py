@@ -17,6 +17,16 @@ DEFAULT_CONFIG = {
     "auto_clean_safe_on_low_disk": False,
     "pause_during_render": True,
     "auto_render_priority": True,
+    "auto_ram_purge_enabled": True,
+    "auto_ram_purge_pct": 78,
+    "auto_zombie_guard": False,
+    "zombie_blacklist": [
+        "WidgetBoard.exe",
+        "SystemSettings.exe",
+        "MicrosoftEdgeUpdate.exe",
+        "AdobeIPCBroker.exe",
+        "CCXProcess.exe",
+    ],
     "check_interval_seconds": 60,
     "custom_channel_paths": [
         os.path.join(USERPROFILE, "shorts"),
@@ -814,3 +824,22 @@ def delete_permission_item(target_path: str) -> tuple[int, int]:
     """Deletes a user-authorized Tier-2 item and returns (freed_bytes, deleted_files)."""
     fr, dl, _ = _delete_tree_best_effort(target_path, delete_root=True)
     return fr, dl
+
+
+def get_full_disk_shortcuts() -> list[dict]:
+    """Returns full-access root shortcuts across all drives and key hidden system folders."""
+    roots = [
+        ("💾 Disco Local C:\\ (Raiz Completa)", "C:\\"),
+        ("👤 Perfil de Usuário (C:\\Users\\...)", USERPROFILE),
+        ("👻 AppData\\Local (Caches Ocultos)", LOCALAPPDATA),
+        ("👻 AppData\\Roaming", APPDATA),
+        ("📦 C:\\ProgramData", r"C:\ProgramData"),
+        ("🛠️ C:\\Program Files", r"C:\Program Files"),
+        ("🛠️ C:\\Program Files (x86)", r"C:\Program Files (x86)"),
+    ]
+    # Add any extra drive letters (D:\, E:\, etc.)
+    for letter in "DEFGHIJK":
+        drv = f"{letter}:\\"
+        if os.path.exists(drv):
+            roots.append((f"💽 Unidade {letter}:\\", drv))
+    return [{"label": lbl, "path": p} for lbl, p in roots if os.path.exists(p)]
