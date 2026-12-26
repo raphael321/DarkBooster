@@ -33,7 +33,8 @@ export const recursiveErosionSource = `<!DOCTYPE html>
 <script>
 (function() {
   const canvas = document.getElementById('c');
-  const ctx = canvas.getContext('2d', { alpha: false });
+  // willReadFrequently keeps the picture in RAM: a frozen GPU canvas can be discarded and turn black
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
   let width = 0, height = 0;
 
   function resize() {
@@ -43,7 +44,6 @@ export const recursiveErosionSource = `<!DOCTYPE html>
     canvas.width = width;
     canvas.height = height;
   }
-  window.addEventListener('resize', resize);
   resize();
 
   function erosionField(x, y, z, t) {
@@ -79,17 +79,28 @@ export const recursiveErosionSource = `<!DOCTYPE html>
 
   let paused = false;
   let running = true;
+  // The sphere turns for a few seconds when the window opens or is used again, then rests
+  const SPIN_MS = 6000;
+  let spinUntil = performance.now() + SPIN_MS;
   window.addEventListener('message', function (event) {
     if (event.source !== window.parent) return;
     paused = Boolean(event.data && event.data.paused);
+    if (!paused) spinUntil = performance.now() + SPIN_MS;
     if (!paused && !running) {
       running = true;
       requestAnimationFrame(render);
     }
   });
 
+  // Resizing clears the canvas, so draw at least one new frame
+  window.addEventListener('resize', function () {
+    resize();
+    lastFrame = 0;
+    draw();
+  });
+
   function render(now) {
-    if (paused) {
+    if (paused || now > spinUntil) {
       running = false;
       return;
     }
@@ -98,6 +109,10 @@ export const recursiveErosionSource = `<!DOCTYPE html>
       return;
     }
     lastFrame = now;
+    draw();
+  }
+
+  function draw() {
     time += 0.025;
     const isLight = document.documentElement.dataset.sfMode === 'light';
 
