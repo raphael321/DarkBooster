@@ -416,35 +416,6 @@ def run_native_webview_window():
             apply_taskbar_icon_to_hwnd(hwnd)
         focus_existing_app_window()
 
-    def set_webview_memory_low(low: bool):
-        """Asks WebView2 to release memory while the window is minimized (best effort)."""
-        try:
-            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Level  # type: ignore
-            from System import Action  # type: ignore
-
-            def apply():
-                core = win.native.browser.webview.CoreWebView2
-                core.MemoryUsageTargetLevel = Level.Low if low else Level.Normal
-
-            win.native.Invoke(Action(apply))
-        except Exception:
-            pass
-
-    state = {"minimized": False}
-
-    def notify_page(minimized: bool):
-        state["minimized"] = minimized
-        flag = "true" if minimized else "false"
-        try:
-            win.evaluate_js(f"window.dispatchEvent(new CustomEvent('db-minimized', {{detail: {flag}}}))")
-        except Exception:
-            pass
-        set_webview_memory_low(minimized)
-
-    win.events.minimized += lambda: notify_page(True)
-    win.events.restored += lambda: notify_page(False)
-    win.events.maximized += lambda: notify_page(False)
-
     def watch_window_memory():
         """Reloads the page when its WebView2 grows past the limit while nobody is using it."""
         last_reload = 0.0
@@ -463,9 +434,7 @@ def run_native_webview_window():
                     continue
                 pid = wintypes.DWORD()
                 user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
-                in_use = pid.value == os.getpid() and not state["minimized"]
-                busy = win.evaluate_js("Boolean(window.__dbBusy)")
-                if in_use or busy:
+                if pid.value == os.getpid() or win.evaluate_js("Boolean(window.__dbBusy)"):
                     continue
                 last_reload = time.time()
                 win.load_url(URL)

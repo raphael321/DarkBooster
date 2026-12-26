@@ -210,7 +210,7 @@ def is_rendering_active() -> tuple[bool, list[str]]:
     Only reads cmdline on node.exe/chrome-headless-shell.exe so it takes < 2ms!
     """
     now = time.time()
-    if (now - _render_cache["ts"]) < 4.0:
+    if (now - _render_cache["ts"]) < 10.0:
         return _render_cache["active"], _render_cache["apps"]
 
     active = []
@@ -628,8 +628,13 @@ def get_gpu_telemetry() -> dict:
     return _gpu_cache["data"]
 
 
+_root_files_cache: dict = {"ts": 0.0, "data": None}
+
+
 def get_system_root_files_info() -> dict:
-    """Checks the exact size of C:\\pagefile.sys and C:\\hiberfil.sys."""
+    """Checks the exact size of C:\\pagefile.sys and C:\\hiberfil.sys (at most once a minute)."""
+    if _root_files_cache["data"] and time.time() - _root_files_cache["ts"] < 60:
+        return _root_files_cache["data"]
     result = {"pagefile_gb": 0.0, "hiberfil_gb": 0.0}
     try:
         for entry in os.scandir("C:\\"):
@@ -640,6 +645,7 @@ def get_system_root_files_info() -> dict:
                 result["hiberfil_gb"] = round(entry.stat(follow_symlinks=False).st_size / (1024 ** 3), 2)
     except Exception:
         pass
+    _root_files_cache.update(ts=time.time(), data=result)
     return result
 
 

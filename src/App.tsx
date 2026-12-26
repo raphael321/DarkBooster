@@ -776,7 +776,7 @@ export default function App() {
     checkForUpdates(false);
   }, []);
 
-  // Full speed while in use, slower without focus, stopped while minimized
+  // Full speed while in use, slower without focus or minimized, stopped when hidden
   useEffect(() => {
     if (activity === "hidden") return;
     const timer = setInterval(fetchTelemetry, activity === "active" ? 4500 : 20000);
