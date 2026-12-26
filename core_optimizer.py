@@ -188,18 +188,17 @@ _gpu_cache = {
     "ts": 0.0,
     "refreshing": False,
     "data": {
-        "available": True,
-        "name": "NVIDIA GeForce RTX 4050 Laptop GPU",
-        "vram_total_mb": 6141,
+        "available": False,
+        "name": "GPU",
+        "vram_total_mb": 0,
         "vram_used_mb": 0,
-        "vram_free_mb": 6141,
-        "temp_c": 48,
+        "vram_free_mb": 0,
+        "temp_c": None,
         "util_percent": 0,
         "clock_mhz": 0,
-        "cpu_temp_c": 62,
-        "sys_temp_c": 52,
-        "cpu_percent": 15.0,
-        "cpu_freq_mhz": 3200,
+        "cpu_temp_c": None,
+        "cpu_percent": None,
+        "cpu_freq_mhz": None,
         "processes": [],
     },
 }
@@ -348,6 +347,8 @@ def kill_process_group(pids: list[int]) -> tuple[int, int]:
             continue
         try:
             p = psutil.Process(pid)
+            if p.name().lower() in PROTECTED_SYSTEM_PROCESSES:
+                continue
             rss = p.memory_info().rss
             p.terminate()
             freed += rss
@@ -357,29 +358,210 @@ def kill_process_group(pids: list[int]) -> tuple[int, int]:
     return killed, round(freed / (1024 * 1024), 1)
 
 
-def kill_orphan_render_workers() -> tuple[int, float]:
+# Only these programs can ever be treated as abandoned. Everything else is left alone.
+ORPHAN_WORKER_NAMES = {"node.exe", "ffmpeg.exe", "ffprobe.exe", "chrome-headless-shell.exe"}
+AUTOMATION_BROWSER_NAMES = {"chrome.exe", "msedge.exe", "chromium.exe"}
+AUTOMATION_MARKERS = ("puppeteer_dev_chrome_profile", "ms-playwright", "playwright_chromiumdev_profile")
+ORPHAN_IDLE_SECONDS = 180
+ORPHAN_IDLE_CPU_RATIO = 0.005
+
+
+class OrphanTracker:
     """
-    Finds and terminates stuck headless Chrome / Playwright / Remotion workers
-    left over from interrupted video generations. Never touches the user's normal browser!
+    Finds worker processes that were really abandoned. All of these must be true:
+    - the name is in the short worker list (or it is a browser started by automation);
+    - the parent process is gone (a reused parent PID counts as gone);
+    - the whole process tree used almost no CPU for ORPHAN_IDLE_SECONDS;
+    - nothing in the tree has a visible window or listens on a network port.
+    Idle time is measured between calls to update(), so a first look never condemns anything.
     """
-    pids = []
-    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+
+    def __init__(self, idle_seconds: float = ORPHAN_IDLE_SECONDS):
+        self.idle_seconds = idle_seconds
+        self._lock = threading.Lock()
+        self._seen: dict[tuple[int, float], dict] = {}
+
+    @staticmethod
+    def _parent_is_gone(proc: psutil.Process) -> bool:
+        ppid = proc.ppid()
+        if ppid in (0, 4):
+            return False
         try:
-            name = (proc.info.get("name") or "").lower()
-            cmd = " ".join(proc.info.get("cmdline") or []).lower()
-            if name == "chrome-headless-shell.exe":
-                pids.append(proc.info["pid"])
-            elif name == "chrome.exe" and (
-                "puppeteer_dev_chrome_profile" in cmd or "ms-playwright" in cmd
-            ):
-                pids.append(proc.info["pid"])
-            elif name == "node.exe" and (
-                "puppeteer_dev_chrome_profile" in cmd or "remotion" in cmd
-            ):
-                pids.append(proc.info["pid"])
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return kill_process_group(pids)
+            return psutil.Process(ppid).create_time() > proc.create_time() + 1.0
+        except psutil.NoSuchProcess:
+            return True
+        except psutil.AccessDenied:
+            return False
+
+    @staticmethod
+    def _is_worker(proc: psutil.Process, name: str) -> bool:
+        if name in ORPHAN_WORKER_NAMES:
+            return True
+        if name in AUTOMATION_BROWSER_NAMES:
+            cmd = " ".join(proc.cmdline()).lower()
+            return any(m in cmd for m in AUTOMATION_MARKERS)
+        return False
+
+    def update(self) -> list[dict]:
+        """Takes one CPU sample and returns the processes confirmed as abandoned."""
+        with self._lock:
+            now = time.time()
+            visible = visible_window_pids()
+            current = {}
+            confirmed = []
+            for proc in psutil.process_iter(["pid", "name"]):
+                try:
+                    name = (proc.info.get("name") or "").lower()
+                    if name not in ORPHAN_WORKER_NAMES and name not in AUTOMATION_BROWSER_NAMES:
+                        continue
+                    if not self._parent_is_gone(proc) or not self._is_worker(proc, name):
+                        continue
+                    tree = [proc] + proc.children(recursive=True)
+                    if any(p.pid in visible or _listens_on_port(p) for p in tree):
+                        continue
+                    cpu = sum(sum(p.cpu_times()[:2]) for p in tree)
+                    ram = sum(p.memory_info().rss for p in tree)
+                    key = (proc.pid, proc.create_time())
+                except (psutil.Error, OSError):
+                    continue  # What cannot be inspected is never condemned
+
+                old = self._seen.get(key)
+                idle_since = now
+                if old:
+                    used = cpu - old["cpu"]
+                    elapsed = max(0.001, now - old["ts"])
+                    # A child that exits lowers the total: that is activity too.
+                    if 0 <= used <= elapsed * ORPHAN_IDLE_CPU_RATIO:
+                        idle_since = old["idle_since"]
+                current[key] = {"cpu": cpu, "ts": now, "idle_since": idle_since}
+                if now - idle_since >= self.idle_seconds:
+                    confirmed.append(
+                        {
+                            "pid": key[0],
+                            "create_time": key[1],
+                            "name": proc.info["name"],
+                            "count": len(tree),
+                            "ram_mb": round(ram / (1024 * 1024), 1),
+                            "idle_minutes": int((now - idle_since) // 60),
+                        }
+                    )
+            self._seen = current
+            confirmed.sort(key=lambda x: x["ram_mb"], reverse=True)
+            return confirmed
+
+    def kill_confirmed(self) -> tuple[int, float, list[str]]:
+        """Re-checks every candidate right now, then ends it with its children."""
+        killed = 0
+        freed = 0.0
+        names = []
+        for item in self.update():
+            try:
+                if psutil.Process(item["pid"]).create_time() != item["create_time"]:
+                    continue
+            except psutil.Error:
+                continue
+            count, mb = kill_process_tree_group([item["pid"]], item["name"])
+            if count:
+                killed += count
+                freed += mb
+                names.append(item["name"])
+        return killed, round(freed, 1), names
+
+
+def _listens_on_port(proc: psutil.Process) -> bool:
+    get = getattr(proc, "net_connections", None) or proc.connections
+    return any(c.status == psutil.CONN_LISTEN for c in get(kind="inet"))
+
+
+def visible_window_pids() -> set[int]:
+    """PIDs that own a visible top-level window with a title."""
+    pids: set[int] = set()
+    try:
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def callback(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                pids.add(pid.value)
+            return True
+
+        user32.EnumWindows(enum_proc(callback), 0)
+    except Exception:
+        pass
+    return pids
+
+
+orphan_tracker = OrphanTracker()
+
+
+def kill_orphan_render_workers() -> tuple[int, float]:
+    """Ends only the workers confirmed as abandoned. A render in progress is never touched."""
+    killed, freed, _names = orphan_tracker.kill_confirmed()
+    return killed, freed
+
+
+class _PDH_FMT_VALUE(ctypes.Structure):
+    # The union inside PDH_FMT_COUNTERVALUE is 8-byte aligned
+    _fields_ = [("CStatus", ctypes.c_uint32), ("_pad", ctypes.c_uint32), ("doubleValue", ctypes.c_double)]
+
+
+class _PDH_FMT_ITEM(ctypes.Structure):
+    _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _PDH_FMT_VALUE)]
+
+
+_pdh_state: dict = {"query": None, "counter": None, "failed": False}
+
+
+def kelvin_tenths_to_celsius(raw: float) -> int | None:
+    """Converts the counter's tenths of a kelvin, rejecting readings no laptop CPU can have."""
+    celsius = round(raw / 10.0 - 273.15)
+    return int(celsius) if 5 <= celsius <= 115 else None
+
+
+def read_cpu_temperature() -> int | None:
+    """Hottest Windows thermal zone in Celsius, or None when the PC does not report one."""
+    if _pdh_state["failed"]:
+        return None
+    try:
+        pdh = ctypes.windll.pdh
+        if _pdh_state["query"] is None:
+            query = ctypes.c_void_p()
+            counter = ctypes.c_void_p()
+            path = "\\Thermal Zone Information(*)\\High Precision Temperature"
+            if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)) != 0:
+                raise OSError("PdhOpenQuery")
+            if pdh.PdhAddEnglishCounterW(query, ctypes.c_wchar_p(path), None, ctypes.byref(counter)) != 0:
+                pdh.PdhCloseQuery(query)
+                raise OSError("PdhAddEnglishCounter")
+            _pdh_state["query"] = query
+            _pdh_state["counter"] = counter
+        if pdh.PdhCollectQueryData(_pdh_state["query"]) != 0:
+            return None
+        size = wintypes.DWORD(0)
+        count = wintypes.DWORD(0)
+        fmt_double = 0x00000200
+        pdh.PdhGetFormattedCounterArrayW(
+            _pdh_state["counter"], fmt_double, ctypes.byref(size), ctypes.byref(count), None
+        )
+        if not size.value:
+            return None
+        buf = (ctypes.c_byte * size.value)()
+        if pdh.PdhGetFormattedCounterArrayW(
+            _pdh_state["counter"], fmt_double, ctypes.byref(size), ctypes.byref(count), ctypes.byref(buf)
+        ):
+            return None
+        items = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_ITEM))
+        temps = [
+            kelvin_tenths_to_celsius(items[i].FmtValue.doubleValue)
+            for i in range(count.value)
+            if items[i].FmtValue.CStatus in (0, 1)
+        ]
+        return max((t for t in temps if t is not None), default=None)
+    except Exception:
+        _pdh_state["failed"] = True
+        return None
 
 
 def _refresh_gpu_telemetry_bg() -> None:
@@ -423,30 +605,8 @@ def _refresh_gpu_telemetry_bg() -> None:
         except Exception:
             pass
 
-        # 3. Live CPU thermal zone temperature (\_TZ.TZ01) via WMI (works without Admin!)
-        try:
-            tz_res = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Select-Object -First 1).HighPrecisionTemperature",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            raw_t = tz_res.stdout.strip()
-            if raw_t.isdigit():
-                val = int(raw_t)
-                cpu_c = round((val / 10.0) - 273.15) if val > 1000 else round(val - 273.15)
-                if 20 <= cpu_c <= 115:
-                    info["cpu_temp_c"] = int(cpu_c)
-                    # System ambient chassis temperature tracks between GPU & CPU temps
-                    info["sys_temp_c"] = int(round((info["temp_c"] * 0.6) + (cpu_c * 0.4) - 4))
-        except Exception:
-            pass
+        # 3. CPU thermal zone, read in this process (no PowerShell per sample)
+        info["cpu_temp_c"] = read_cpu_temperature()
 
         _gpu_cache["data"] = info
     except Exception:
@@ -459,10 +619,10 @@ def _refresh_gpu_telemetry_bg() -> None:
 def get_gpu_telemetry() -> dict:
     """
     Returns GPU + CPU + System thermal telemetry instantaneously from cache (<0.1ms)
-    and triggers a non-blocking background refresh at most once every 5s.
+    and triggers a non-blocking background refresh at most once every 8s.
     """
     now = time.time()
-    if not _gpu_cache["refreshing"] and (now - _gpu_cache["ts"]) > 5.0:
+    if not _gpu_cache["refreshing"] and (now - _gpu_cache["ts"]) > 8.0:
         _gpu_cache["refreshing"] = True
         threading.Thread(target=_refresh_gpu_telemetry_bg, daemon=True).start()
     return _gpu_cache["data"]
@@ -967,7 +1127,7 @@ def apply_debloat_tweak(tweak_id: str, optimize: bool = True) -> tuple[bool, str
 
 _battery_health_cache = {
     "ts": 0.0,
-    "health_pct": 94.0,
+    "health_pct": None,
     "design_mwh": 0,
     "full_mwh": 0,
     "active_mode": "balanced",
@@ -1020,18 +1180,82 @@ def get_battery_and_thermal_status() -> dict:
         "health_percent": _battery_health_cache["health_pct"],
         "design_mwh": _battery_health_cache["design_mwh"],
         "full_mwh": _battery_health_cache["full_mwh"],
-        "gpu_temp_c": gpu.get("temp_c", 46),
+        "gpu_temp_c": gpu.get("temp_c"),
         "active_mode": _battery_health_cache["active_mode"],
         "fan_mode": _battery_health_cache["fan_mode"],
         "fan_speed": _battery_health_cache["fan_speed"],
     }
 
 
-def set_nitrosense_fan_mode(fan_mode: str, custom_speed: int = 75) -> tuple[bool, str]:
+FAN_MODE_CODES = {"auto": 1, "max": 2, "custom": 3}
+FAN_GROUP = 0x0009  # CPU fan (bit 0) + GPU fan (bit 3)
+
+
+def build_fan_script(fan_mode: str, speed: int) -> str:
     """
-    Controls the Acer Nitro ANV15-41 CPU & GPU Fans directly via root\\wmi -> AcerGamingFunction
-    (SetGamingFanBehavior & SetGamingFanSpeed) and syncs NitroSense ProfilePool config.json.
-    Modes: 'auto' (Automático), 'max' (100% Máximo Turbo), 'custom' (30% - 100% Custom), 'open_app' (Abrir NitroSense).
+    PowerShell that sends the command to AcerGamingFunction, then reads mode, speed and RPM back.
+    The low byte of every answer is the firmware status: 0 means accepted.
+    """
+    code = FAN_MODE_CODES[fan_mode]
+    behavior = (code << 16) | (code << 22) | FAN_GROUP
+    speeds = ""
+    if fan_mode == "custom":
+        for fan_id in (0x01, 0x04):
+            speeds += f"$out.set += [uint64](Call 'SetGamingFanSpeed' ([uint64]{(speed << 8) | fan_id})); "
+    return (
+        "$ErrorActionPreference = 'Stop'; "
+        "$i = Get-CimInstance -Namespace root\\wmi -ClassName AcerGamingFunction | Select-Object -First 1; "
+        "if (-not $i) { throw 'AcerGamingFunction ausente' }; "
+        "function Call($m, $v) { (Invoke-CimMethod -InputObject $i -MethodName $m -Arguments @{gmInput = $v}).gmOutput }; "
+        "function Rpm { @(0x0201, 0x0601) | ForEach-Object { try { [uint64](Call 'GetGamingSysInfo' ([uint32]$_)) } catch { $null } } }; "
+        "$out = @{ set = @(); before = @(Rpm) }; "
+        f"$out.set += [uint64](Call 'SetGamingFanBehavior' ([uint64]{behavior})); "
+        f"{speeds}"
+        "Start-Sleep -Milliseconds 2500; "
+        f"$out.mode = [uint64](Call 'GetGamingFanBehavior' ([uint32]{FAN_GROUP})); "
+        "$out.speed = @(0x01, 0x04 | ForEach-Object { [uint64](Call 'GetGamingFanSpeed' ([uint32]$_)) }); "
+        "$out.after = @(Rpm); "
+        "$out | ConvertTo-Json -Compress"
+    )
+
+
+def _sensor_rpm(raw) -> int | None:
+    """Sensor answers carry the status in bits 0-7 and the value in bits 8-23."""
+    if raw is None or int(raw) & 0xFF:
+        return None
+    return (int(raw) >> 8) & 0xFFFF
+
+
+def evaluate_fan_result(fan_mode: str, speed: int, data: dict) -> tuple[bool, str]:
+    """Decides from the firmware's own answers whether the fans really took the command."""
+    if any(int(v) & 0xFF for v in data["set"]):
+        return False, "⚠️ A BIOS recusou o comando da ventoinha. Nada mudou."
+    raw = int(data["mode"])
+    if raw & 0xFF:
+        return False, "⚠️ O comando foi enviado, mas a BIOS não deixou conferir o resultado."
+    modes = {(raw >> 8) & 0b11, (raw >> 14) & 0b11}
+    if modes != {FAN_MODE_CODES[fan_mode]}:
+        return False, "⚠️ A BIOS voltou para outro modo logo depois do comando. O NitroSense aberto pode causar isso."
+    if fan_mode == "custom":
+        got = [(int(v) >> 8) & 0xFF for v in data["speed"] if not int(v) & 0xFF]
+        if len(got) != 2 or any(abs(g - speed) > 5 for g in got):
+            return False, f"⚠️ A BIOS aceitou o modo manual, mas não a velocidade de {speed}%."
+
+    after = [_sensor_rpm(v) for v in data.get("after", [])]
+    before = [_sensor_rpm(v) for v in data.get("before", [])]
+    label = {"auto": "Automático", "max": "Máximo", "custom": f"Manual {speed}%"}[fan_mode]
+    if len(after) == 2 and None not in after:
+        rpm = f"CPU {after[0]} RPM, GPU {after[1]} RPM"
+        if len(before) == 2 and None not in before:
+            rpm += f" (antes: {before[0]} e {before[1]})"
+        return True, f"Modo {label} confirmado pela BIOS. {rpm}."
+    return True, f"Modo {label} confirmado pela BIOS. Este notebook não informou a rotação."
+
+
+def set_nitrosense_fan_mode(fan_mode: str, custom_speed: int = 75) -> tuple[bool, str, bool]:
+    """
+    Controls the Acer Nitro fans. Returns (ok, message, needs_admin).
+    Success is reported only after the firmware confirms the new mode.
     """
     if fan_mode == "open_app":
         ps_launch = (
@@ -1042,90 +1266,35 @@ def set_nitrosense_fan_mode(fan_mode: str, custom_speed: int = 75) -> tuple[bool
             ["powershell", "-NoProfile", "-Command", ps_launch],
             creationflags=CREATE_NO_WINDOW,
         )
-        return True, "Abrindo aplicativo oficial Acer NitroSense..."
+        return True, "Abrindo o NitroSense...", False
 
-    speed_clamped = max(30, min(100, int(custom_speed)))
-    _battery_health_cache["fan_mode"] = fan_mode
-    _battery_health_cache["fan_speed"] = speed_clamped
+    if fan_mode not in FAN_MODE_CODES:
+        return False, "Modo de ventoinha desconhecido.", False
+    speed = max(30, min(100, int(custom_speed)))
+    if not is_user_admin():
+        return False, "O Windows só libera as ventoinhas com o Modo Admin. Ative uma vez e tente de novo.", True
 
-    # 1. Update NitroSense ProfilePool config.json if accessible
-    ns_cfg_path = r"C:\ProgramData\OEM\NitroSense\ProfilePool\config.json"
-    if os.path.exists(ns_cfg_path):
-        try:
-            with open(ns_cfg_path, "r", encoding="utf-8") as f:
-                ns_data = json.load(f)
-            mode_num = 0 if fan_mode == "auto" else (1 if fan_mode == "max" else 2)
-            for prof in ns_data.get("Scenario", {}).get("profiles", []):
-                if "fanControl" in prof:
-                    prof["fanControl"]["mode"] = mode_num
-                    for fd in prof["fanControl"].get("custom_fan_data", []):
-                        fd["fan_custom_auto"] = 1 if fan_mode == "auto" else 0
-                        fd["fan_custom_speed"] = 100 if fan_mode == "max" else speed_clamped
-            with open(ns_cfg_path, "w", encoding="utf-8") as f:
-                json.dump(ns_data, f, indent="\t", ensure_ascii=False)
-        except Exception:
-            pass
-
-    # 2. Construct REAL AcerGamingFunction WMI command for Acer Nitro (ANV15-41)
-    # Bit Layout (SetGamingFanBehavior gmInput uint64):
-    #   Bits 0-15  = Fan Group Bitmap: CPU Fan (bit 0 = 0x1) | GPU Fan (bit 3 = 0x8) => 0x0009
-    #   Bits 16-17 = CPU Fan Mode (1 = Auto, 2 = Turbo/Max, 3 = Custom)
-    #   Bits 22-23 = GPU Fan Mode (1 = Auto, 2 = Turbo/Max, 3 = Custom)
-    if fan_mode == "auto":
-        behavior_val = (1 << 16) | (1 << 22) | 0x0009  # 0x00410009
-        speed_cmd = ""
-        msg = "🔄 Ventoinhas da CPU e RTX 4050 em Modo Automático Inteligente!"
-    elif fan_mode == "max":
-        behavior_val = (2 << 16) | (2 << 22) | 0x0009  # 0x00820009
-        cpu_sp = (100 << 8) | 0x01
-        gpu_sp = (100 << 8) | 0x04
-        speed_cmd = (
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{cpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{gpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", build_fan_script(fan_mode, speed)],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            creationflags=CREATE_NO_WINDOW,
         )
-        msg = "🌪️ Ventoinhas do Acer Nitro em VELOCIDADE MÁXIMA (100% CoolBoost Turbo)!"
-    else:
-        behavior_val = (3 << 16) | (3 << 22) | 0x0009  # 0x00C30009
-        cpu_sp = (speed_clamped << 8) | 0x01
-        gpu_sp = (speed_clamped << 8) | 0x04
-        speed_cmd = (
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{cpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
-            f"Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanSpeed -Arguments @{{gmInput=[uint64]{gpu_sp}}} -ErrorAction SilentlyContinue | Out-Null; "
-        )
-        msg = f"🌬️ Ventoinhas do Acer Nitro ajustadas para {speed_clamped}% (CPU & GPU)!"
+        if res.returncode != 0 or not res.stdout.strip():
+            err = (res.stderr or "sem resposta").strip()
+            return False, f"⚠️ O comando da ventoinha falhou: {err[:140]}", False
+        ok, msg = evaluate_fan_result(fan_mode, speed, json.loads(res.stdout.strip().splitlines()[-1]))
+    except subprocess.TimeoutExpired:
+        return False, "⚠️ A BIOS não respondeu ao comando da ventoinha em 15 segundos.", False
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        return False, f"⚠️ Resposta inesperada da ventoinha: {e}", False
 
-    ps_wmi = (
-        "$inst = Get-CimInstance -Namespace root\\wmi -ClassName AcerGamingFunction -ErrorAction Stop; "
-        "if (-not $inst) { Write-Output 'NO_WMI'; exit 2 }; "
-        f"$r = Invoke-CimMethod -InputObject $inst -MethodName SetGamingFanBehavior -Arguments @{{gmInput=[uint64]{behavior_val}}} -ErrorAction Stop; "
-        f"{speed_cmd}"
-        "Write-Output ('OK:' + $r.gmOutput)"
-    )
-
-    if is_user_admin():
-        try:
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_wmi],
-                capture_output=True,
-                text=True,
-                timeout=4.0,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            out = (res.stdout or "").strip()
-            if res.returncode == 0 and "OK:" in out:
-                return True, msg
-            err = (res.stderr or out or "Erro WMI AcerGamingFunction").strip()
-            return False, f"⚠️ A placa-mãe recusou o comando da ventoinha ({err[:90]}). Tente pelo botão 'Abrir App NitroSense ↗'."
-        except Exception as e:
-            return False, f"⚠️ Erro ao enviar comando WMI da ventoinha: {e}"
-    else:
-        launched = run_admin_command(
-            "powershell.exe",
-            f'-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "{ps_wmi}"',
-        )
-        if not launched:
-            return False, "⚠️ Permissão de Administrador necessária para controlar as ventoinhas! Clique em 'Ativar Modo Admin do Sistema' no topo."
-        return True, msg + " (Comando Admin enviado à BIOS Acer)"
+    if ok:
+        _battery_health_cache["fan_mode"] = fan_mode
+        _battery_health_cache["fan_speed"] = speed
+    return ok, msg, False
 
 
 def set_power_thermal_mode(mode_id: str) -> tuple[bool, str]:
@@ -1162,11 +1331,9 @@ def set_power_thermal_mode(mode_id: str) -> tuple[bool, str]:
 # =============================================================================
 # v3.0 KERNEL MEMORY ENGINE (STANDBY LIST PURGE), ZOMBIE HUNTER, FREEZE & FILE UNLOCKER
 # =============================================================================
-import json as _json
-
 _frozen_process_names: set[str] = set()
 
-ZOMBIE_KNOWN_LEECHES = {
+BACKGROUND_APP_LABELS = {
     "widgetboard.exe": "Widget Windows 11",
     "widgets.exe": "Widget Windows 11",
     "systemsettings.exe": "App UWP Suspenso",
@@ -1182,7 +1349,6 @@ ZOMBIE_KNOWN_LEECHES = {
     "steamwebhelper.exe": "Steam Web Helper",
     "riotclientservices.exe": "Riot Client 2º Plano",
     "riotclientux.exe": "Riot Client UI",
-    "chrome-headless-shell.exe": "Worker Headless Zumbi",
     "phoneexperiencehost.exe": "Vincular ao Celular",
     "xboxpcapp.exe": "Xbox App 2º Plano",
     "gamebar.exe": "Xbox Game Bar",
@@ -1196,13 +1362,6 @@ VM_MEMORY_NAMES = {
     "vmmem.exe",
     "vmwp.exe",
     "virtualboxvm.exe",
-}
-
-ORPHAN_SHELL_NAMES = {
-    "powershell.exe",
-    "cmd.exe",
-    "conhost.exe",
-    "openconsole.exe",
 }
 
 
@@ -1462,29 +1621,14 @@ def super_kernel_ram_purge() -> dict:
 
 def scan_zombies_and_hogs(blacklist: list[str] | None = None) -> dict:
     """
-    Classifies ALL running processes into:
-    - zombies: Suspended UWP apps, background bloatware/overlays, orphan terminals, headless workers, VMs, and blacklisted apps.
+    Splits running processes into:
+    - zombies: workers confirmed as abandoned by OrphanTracker.
     - heavy_apps: Active user apps (Opera, Chrome, Claude, Node, Discord, etc.) that can be Frozen (0% CPU, -80% RAM) or Tree-Killed.
     """
     bl_set = {x.lower() for x in (blacklist or [])}
     protected_pids = _get_protected_self_pids()
 
-    # Find PIDs with visible top-level windows
-    visible_pids = set()
-    try:
-        user32 = ctypes.windll.user32
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-        def _enum_cb(hwnd, lparam):
-            if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
-                pid = wintypes.DWORD()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                visible_pids.add(pid.value)
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
-    except Exception:
-        pass
+    visible_pids = visible_window_pids()
 
     grouped = {}
     for p in psutil.process_iter(["pid", "name", "memory_info", "status"]):
@@ -1494,11 +1638,8 @@ def scan_zombies_and_hogs(blacklist: list[str] | None = None) -> dict:
                 continue
             name = p.info.get("name") or "Unknown"
             nl = name.lower()
-            if nl in PROTECTED_SYSTEM_PROCESSES and nl not in bl_set and nl not in ZOMBIE_KNOWN_LEECHES:
+            if nl in PROTECTED_SYSTEM_PROCESSES:
                 continue
-            if nl in ("msedgewebview2.exe", "pythonw.exe", "python.exe") and nl not in bl_set:
-                # Keep our own stack safe unless explicitly blacklisted
-                pass
 
             rss = p.info["memory_info"].rss if p.info.get("memory_info") else 0
             status = (p.info.get("status") or "").lower()
@@ -1525,7 +1666,6 @@ def scan_zombies_and_hogs(blacklist: list[str] | None = None) -> dict:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-    zombies = []
     heavy_apps = []
 
     for nl, g in grouped.items():
@@ -1534,18 +1674,17 @@ def scan_zombies_and_hogs(blacklist: list[str] | None = None) -> dict:
         if ram_mb < 15.0 and not g["is_blacklisted"] and g["suspended_count"] == 0:
             continue
 
-        reason = None
         is_vm = nl in VM_MEMORY_NAMES
         if g["is_blacklisted"]:
-            reason = "🛡️ Na Lista Negra (Auto-Kill)"
+            label = "🛡️ Na sua lista de encerramento"
         elif is_vm:
-            reason = "📦 Memória VM / WSL / Hyper-V"
-        elif nl in ZOMBIE_KNOWN_LEECHES:
-            reason = f"🧟 {ZOMBIE_KNOWN_LEECHES[nl]}"
-        elif g["suspended_count"] == count and not g["is_frozen"]:
-            reason = "💤 App UWP Suspenso na RAM"
-        elif nl in ORPHAN_SHELL_NAMES and not g["has_window"] and count >= 2:
-            reason = f"👻 {count}x Terminais Ocultos em 2º Plano"
+            label = "📦 Memória VM / WSL / Hyper-V"
+        elif g["is_frozen"]:
+            label = "❄️ Congelado (0% CPU)"
+        elif nl in BACKGROUND_APP_LABELS:
+            label = BACKGROUND_APP_LABELS[nl]
+        else:
+            label = "⚡ App Ativo"
 
         entry = {
             "name": g["name"],
@@ -1558,15 +1697,13 @@ def scan_zombies_and_hogs(blacklist: list[str] | None = None) -> dict:
             "is_blacklisted": g["is_blacklisted"],
             "is_frozen": g["is_frozen"] or (g["suspended_count"] == count and g["is_frozen"]),
             "is_vm": is_vm,
-            "reason": reason or ("❄️ Congelado (0% CPU)" if g["is_frozen"] else "⚡ App Ativo"),
+            "reason": label,
         }
 
-        if reason is not None:
-            zombies.append(entry)
-        elif ram_mb >= 40.0 or g["is_frozen"]:
+        if g["is_blacklisted"] or ram_mb >= 40.0 or g["is_frozen"]:
             heavy_apps.append(entry)
 
-    zombies.sort(key=lambda x: x["rss_bytes"], reverse=True)
+    zombies = orphan_tracker.update()
     heavy_apps.sort(key=lambda x: x["rss_bytes"], reverse=True)
 
     return {
@@ -1596,6 +1733,8 @@ def freeze_process_group(pids: list[int], name: str = "") -> tuple[int, float]:
             continue
         try:
             p = psutil.Process(pid)
+            if p.name().lower() in PROTECTED_SYSTEM_PROCESSES:
+                continue
             before_rss += p.memory_info().rss
             p.suspend()
             h = kernel32.OpenProcess(0x1000 | 0x0100, False, pid)
@@ -1638,6 +1777,8 @@ def kill_process_tree_group(pids: list[int], name: str = "") -> tuple[int, float
             continue
         try:
             p = psutil.Process(pid)
+            if p.name().lower() in PROTECTED_SYSTEM_PROCESSES:
+                continue
             all_targets[p.pid] = p
             for ch in p.children(recursive=True):
                 if ch.pid not in protected:
@@ -1677,35 +1818,25 @@ def shutdown_wsl_vms() -> tuple[bool, str]:
         return False, str(e)
 
 
-def exterminate_all_zombies(blacklist: list[str] | None = None, blacklist_only: bool = False) -> dict:
+def exterminate_all_zombies(blacklist: list[str] | None = None, include_blacklist: bool = False) -> dict:
     """
-    Exterminates detected safe zombies (suspended UWP apps, overlays, bloatware, headless workers,
-    and user-blacklisted apps). Never touches Antigravity, Opera, Chrome, Claude, or system kernel.
+    Ends the workers confirmed as abandoned. With include_blacklist, also ends the apps
+    that the user listed by name. Nothing else is ever closed.
     """
-    scan = scan_zombies_and_hogs(blacklist)
-    killed_total = 0
-    freed_mb = 0.0
-    names_killed = []
-
-    for z in scan["zombies"]:
-        if z["is_vm"]:
-            continue  # VMs have their own dedicated safe 'wsl --shutdown' button
-        if blacklist_only and not z["is_blacklisted"]:
-            continue
-        if z["name_low"] in ORPHAN_SHELL_NAMES and not z["is_blacklisted"]:
-            continue  # Don't bulk-kill shells unless explicitly clicked or blacklisted
-        k, fmb = kill_process_tree_group(z["pids"], z["name"])
-        if k > 0:
-            killed_total += k
-            freed_mb += fmb
-            names_killed.append(z["name"])
-
-    purge = super_kernel_ram_purge() if not blacklist_only else {"freed_mb": 0.0, "available_gb": get_kernel_memory_xray()["phys_avail_gb"]}
+    killed, freed, names = orphan_tracker.kill_confirmed()
+    if include_blacklist and blacklist:
+        wanted = {x.lower() for x in blacklist}
+        pids = [p.info["pid"] for p in psutil.process_iter(["pid", "name"]) if (p.info["name"] or "").lower() in wanted]
+        count, mb = kill_process_tree_group(pids)
+        if count:
+            killed += count
+            freed += mb
+            names.extend(sorted(wanted))
     return {
-        "killed_count": killed_total,
-        "names_killed": names_killed,
-        "freed_mb": round(freed_mb + purge.get("freed_mb", 0.0), 1),
-        "available_gb": purge.get("available_gb", 0.0),
+        "killed_count": killed,
+        "names_killed": names,
+        "freed_mb": round(freed, 1),
+        "available_gb": round(psutil.virtual_memory().available / (1024**3), 2),
     }
 
 
@@ -1799,18 +1930,11 @@ def force_unlock_and_delete(target_path: str) -> tuple[bool, str, int]:
     if not target_path or not os.path.exists(target_path):
         return False, "Arquivo ou pasta não encontrado.", 0
 
-    # Safety guard: NEVER allow force-deleting critical root Windows folders
-    norm = os.path.normcase(os.path.abspath(target_path)).rstrip("\\")
-    forbidden = {
-        "c:",
-        "c:\\windows",
-        "c:\\windows\\system32",
-        "c:\\users",
-        "c:\\program files",
-        "c:\\program files (x86)",
-    }
-    if norm in forbidden:
-        return False, "🛡️ Proteção do Sistema: não é permitido apagar a raiz do Windows!", 0
+    import core_scanner as _sc
+
+    reason = _sc.protected_path_reason(target_path)
+    if reason:
+        return False, f"🛡️ {reason}", 0
 
     lockers = find_file_lockers(target_path)
     killed_lockers = []
@@ -1844,7 +1968,6 @@ def force_unlock_and_delete(target_path: str) -> tuple[bool, str, int]:
         except Exception:
             pass
 
-    import core_scanner as _sc
     freed, deleted, skipped = _sc._delete_tree_best_effort(target_path, delete_root=True)
     locker_txt = f" (Desbloqueado fechando: {', '.join(set(killed_lockers))})" if killed_lockers else ""
 

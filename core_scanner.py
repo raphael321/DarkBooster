@@ -3,7 +3,6 @@ import datetime
 import hashlib
 import json
 import os
-import shutil
 import time
 
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", r"C:\Users\rapha\AppData\Local")
@@ -17,16 +16,12 @@ DEFAULT_CONFIG = {
     "auto_clean_safe_on_low_disk": False,
     "pause_during_render": True,
     "auto_render_priority": True,
-    "auto_ram_purge_enabled": True,
+    "auto_ram_purge_enabled": False,
     "auto_ram_purge_pct": 78,
     "auto_zombie_guard": False,
-    "zombie_blacklist": [
-        "WidgetBoard.exe",
-        "SystemSettings.exe",
-        "MicrosoftEdgeUpdate.exe",
-        "AdobeIPCBroker.exe",
-        "CCXProcess.exe",
-    ],
+    "zombie_blacklist": [],
+    "lite_mode": False,
+    "window_ram_limit_mb": 900,
     "check_interval_seconds": 60,
     "custom_channel_paths": [
         os.path.join(USERPROFILE, "shorts"),
@@ -99,6 +94,77 @@ def fast_dir_size(path: str, max_seconds: float = 0.8) -> tuple[int, int, bool]:
         except Exception:
             pass
     return total, files, False
+
+
+# Temp files younger than this may belong to a render or installer that is still running.
+TEMP_MIN_AGE_SECONDS = 24 * 3600
+
+
+def _scan_temp_entry(path: str, max_seconds: float = 2.0) -> tuple[int, int, float, bool]:
+    """
+    Returns (bytes, files, newest_change_ts, capped) for a temp file or folder.
+    Creation time counts too: extracted files keep an old modification date.
+    """
+    total = files = 0
+    newest = 0.0
+    t0 = time.perf_counter()
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return 0, 0, time.time(), False
+    newest = max(st.st_mtime, st.st_ctime)
+    if not os.path.isdir(path) or os.path.islink(path):
+        return st.st_size, 1, newest, False
+    stack = [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    if (time.perf_counter() - t0) > max_seconds:
+                        return total, files, newest, True
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    newest = max(newest, st.st_mtime, st.st_ctime)
+                    if entry.is_dir(follow_symlinks=False):
+                        if not (getattr(st, "st_file_attributes", 0) & 0x400):
+                            stack.append(entry.path)
+                    else:
+                        total += st.st_size
+                        files += 1
+        except OSError:
+            continue
+    return total, files, newest, False
+
+
+def _temp_units(cat: dict) -> list[str]:
+    """Splits a temp category into the files/folders that are kept or deleted as a whole."""
+    units = []
+    for p in cat.get("paths", []):
+        if p in cat.get("container_paths", []):
+            try:
+                units.extend(e.path for e in os.scandir(p))
+            except OSError:
+                pass
+        elif os.path.lexists(p):
+            units.append(p)
+    return units
+
+
+def _old_temp_units(cat: dict, budget: float = 4.0) -> tuple[list[tuple[str, int, int]], bool]:
+    """Returns the (path, bytes, files) entries untouched for 24 h, and whether time ran out."""
+    limit = time.time() - TEMP_MIN_AGE_SECONDS
+    old = []
+    t0 = time.perf_counter()
+    for path in _temp_units(cat):
+        left = budget - (time.perf_counter() - t0)
+        if left <= 0:
+            return old, True
+        size, files, newest, capped = _scan_temp_entry(path, max_seconds=left)
+        if not capped and newest < limit:
+            old.append((path, size, files))
+    return old, False
 
 
 def format_size(size_bytes: int, capped: bool = False) -> str:
@@ -207,6 +273,8 @@ def get_safe_categories() -> list[dict]:
             "title": "Temp: Arquivos Temporários do Claude",
             "desc": "Arquivos temporários acumulados em AppData\\Local\\Temp\\claude.",
             "paths": [claude_temp_path],
+            "container_paths": [claude_temp_path],
+            "only_old": True,
             "default_checked": True,
             "action_type": "delete_contents",
         },
@@ -215,6 +283,7 @@ def get_safe_categories() -> list[dict]:
             "title": "Temp: Bundles de Renderização (Remotion / Puppeteer / SQLite)",
             "desc": "Bundles webpack do Remotion, perfis headless e arquivos etilqs_* deixados por renderizações anteriores.",
             "paths": remotion_paths,
+            "only_old": True,
             "open_dir": temp_root,
             "default_checked": True,
             "action_type": "delete_paths",
@@ -222,7 +291,9 @@ def get_safe_categories() -> list[dict]:
         {
             "id": "temp_general",
             "title": "Temp: Arquivos Temporários Gerais do Windows",
-            "desc": "Restante da pasta AppData\\Local\\Temp e C:\\Windows\\Temp (arquivos em uso são ignorados com segurança).",
+            "desc": "Restante da pasta AppData\\Local\\Temp e C:\\Windows\\Temp (poupa o que mudou nas últimas 24 horas).",
+            "container_paths": [r"C:\Windows\Temp"],
+            "only_old": True,
             "paths": general_temp_paths + ([r"C:\Windows\Temp"] if os.path.exists(r"C:\Windows\Temp") else []),
             "open_dir": temp_root,
             "default_checked": True,
@@ -315,7 +386,12 @@ def scan_safe_categories() -> list[dict]:
         total_files = 0
         any_capped = False
         existing_paths = []
-        for p in cat["paths"]:
+        if cat.get("only_old"):
+            existing_paths = [p for p in cat["paths"] if os.path.exists(p)]
+            units, any_capped = _old_temp_units(cat)
+            total_bytes = sum(u[1] for u in units)
+            total_files = sum(u[2] for u in units)
+        for p in [] if cat.get("only_old") else cat["paths"]:
             if os.path.exists(p):
                 existing_paths.append(p)
                 sz, fc, cap = fast_dir_size(p, max_seconds=0.6)
@@ -635,9 +711,51 @@ def _partial_file_hash(filepath: str, size: int) -> str | None:
         return None
 
 
+_full_hash_cache: dict[tuple[str, int, int], str] = {}
+
+
+def _full_file_hash(filepath: str, deadline: float) -> str | None:
+    """Hashes the whole file. Returns None on a read error or when the deadline passes."""
+    try:
+        st = os.stat(filepath)
+        key = (os.path.normcase(filepath), st.st_size, st.st_mtime_ns)
+        if key in _full_hash_cache:
+            return _full_hash_cache[key]
+        h = hashlib.blake2b(digest_size=20)
+        with open(filepath, "rb") as f:
+            while chunk := f.read(4 * 1024 * 1024):
+                if time.perf_counter() > deadline:
+                    return None
+                h.update(chunk)
+        if len(_full_hash_cache) > 5000:
+            _full_hash_cache.clear()
+        _full_hash_cache[key] = h.hexdigest()
+        return _full_hash_cache[key]
+    except OSError:
+        return None
+
+
+def _group_identical(paths: list[str], deadline: float) -> list[tuple[str, list[str]]]:
+    """Groups files with the same full content, counting hard links to one file only once."""
+    by_hash: dict[str, list[str]] = {}
+    seen_inodes = set()
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if st.st_ino and (st.st_dev, st.st_ino) in seen_inodes:
+            continue
+        seen_inodes.add((st.st_dev, st.st_ino))
+        full = _full_file_hash(p, deadline)
+        if full:
+            by_hash.setdefault(full, []).append(p)
+    return [(h, ps) for h, ps in by_hash.items() if len(ps) > 1]
+
+
 def scan_duplicate_files(custom_roots: list[str] | None = None, min_size_mb: int = 10) -> list[dict]:
     """
-    Fast 3-stage duplicate file finder across Dark channels, Downloads, Videos, and Music.
+    Duplicate file finder (size, head/tail hash, then the whole file) across Dark channels, Downloads, Videos, and Music.
     Finds identical B-rolls, audio tracks, renders, and assets >= min_size_mb.
     Returns duplicate groups with wasted space and paths of extra copies.
     """
@@ -683,7 +801,9 @@ def scan_duplicate_files(custom_roots: list[str] | None = None, min_size_mb: int
                 pass
 
     groups = []
-    for sz, paths in by_size.items():
+    deadline = time.perf_counter() + 90.0
+    # Biggest files first: they waste the most space if the time budget runs out.
+    for sz, paths in sorted(by_size.items(), reverse=True):
         if len(paths) < 2:
             continue
         # Deduplicate normalized paths
@@ -691,15 +811,18 @@ def scan_duplicate_files(custom_roots: list[str] | None = None, min_size_mb: int
         if len(unique_paths) < 2:
             continue
 
-        by_hash: dict[str, list[str]] = {}
+        by_partial: dict[str, list[str]] = {}
         for p in unique_paths:
             ph = _partial_file_hash(p, sz)
             if ph:
-                by_hash.setdefault(ph, []).append(p)
+                by_partial.setdefault(ph, []).append(p)
 
-        for ph, dup_list in by_hash.items():
-            if len(dup_list) < 2:
-                continue
+        identical = []
+        for candidates in by_partial.values():
+            if len(candidates) > 1:
+                identical.extend(_group_identical(candidates, deadline))
+
+        for ph, dup_list in identical:
             dup_list_sorted = sorted(dup_list, key=lambda x: len(x))
             original = dup_list_sorted[0]
             extras = dup_list_sorted[1:]
@@ -804,7 +927,13 @@ def clean_safe_category_detailed(cat: dict) -> tuple[int, int, int]:
     total_skipped = 0
     delete_root = action == "delete_paths"
 
-    for p in cat.get("paths", []):
+    if cat.get("only_old"):
+        targets = [u[0] for u in _old_temp_units(cat, budget=8.0)[0]]
+        delete_root = True
+    else:
+        targets = cat.get("paths", [])
+
+    for p in targets:
         if os.path.exists(p):
             fr, dl, sk = _delete_tree_best_effort(p, delete_root=delete_root)
             total_freed += fr
@@ -820,8 +949,62 @@ def clean_safe_category(cat: dict) -> tuple[int, int]:
     return fr, dl
 
 
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path)).rstrip("\\/")
+
+
+def _protected_roots() -> tuple[set[str], list[str]]:
+    """Returns (folders that cannot be deleted themselves, folders whose contents are off limits too)."""
+    env = os.environ.get
+    windir = env("SystemRoot", r"C:\Windows")
+    drive = env("SystemDrive", "C:") + "\\"
+    program_dirs = [env("ProgramFiles", r"C:\Program Files"), env("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+    program_data = env("ProgramData", r"C:\ProgramData")
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+
+    exact = [os.path.dirname(USERPROFILE), USERPROFILE, os.path.dirname(LOCALAPPDATA), LOCALAPPDATA, APPDATA, program_data]
+    exact += program_dirs
+    exact += [os.path.join(LOCALAPPDATA, "Temp"), os.path.join(LOCALAPPDATA, "Programs"), os.path.join(LOCALAPPDATA, "Packages")]
+    onedrive = env("OneDrive") or os.path.join(USERPROFILE, "OneDrive")
+    for base in (USERPROFILE, onedrive):
+        exact.append(base)
+        for name in ("Desktop", "Documents", "Documentos", "Downloads", "Pictures", "Imagens", "Videos", "Music", "OneDrive"):
+            exact.append(os.path.join(base, name))
+    parent = app_dir
+    while os.path.dirname(parent) != parent:
+        exact.append(parent)
+        parent = os.path.dirname(parent)
+
+    tree = [windir, app_dir, os.path.join(program_data, "Microsoft")]
+    tree += [os.path.join(d, sub) for d in program_dirs for sub in ("Common Files", "WindowsApps", "Windows Defender")]
+    tree += [os.path.join(drive, n) for n in ("$Recycle.Bin", "System Volume Information", "Recovery", "Boot", "EFI")]
+    tree += [os.path.join(drive, n) for n in ("pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr")]
+    tree += [os.path.join(USERPROFILE, ".ssh"), os.path.join(USERPROFILE, "NTUSER.DAT")]
+    return {_norm(p) for p in exact}, [_norm(p) for p in tree]
+
+
+def protected_path_reason(target_path: str) -> str | None:
+    """Explains why a path must never be deleted, or returns None when deleting it is allowed."""
+    if not target_path or not os.path.isabs(target_path):
+        return "Caminho inválido."
+    norm = _norm(target_path)
+    if os.path.dirname(norm) == norm or len(norm) <= 2:
+        return "A raiz de um disco não pode ser apagada."
+    exact, tree = _protected_roots()
+    if norm in exact:
+        return "Esta é uma pasta principal do Windows, do seu usuário ou do DarkBooster."
+    for root in tree:
+        if norm == root or norm.startswith(root + os.sep) or root.startswith(norm + os.sep):
+            return "Esta pasta pertence ao Windows ou ao DarkBooster."
+    if any(p.startswith(norm + os.sep) for p in exact):
+        return "Esta pasta contém pastas principais do Windows ou do seu usuário."
+    return None
+
+
 def delete_permission_item(target_path: str) -> tuple[int, int]:
     """Deletes a user-authorized Tier-2 item and returns (freed_bytes, deleted_files)."""
+    if protected_path_reason(target_path):
+        return 0, 0
     fr, dl, _ = _delete_tree_best_effort(target_path, delete_root=True)
     return fr, dl
 

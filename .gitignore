@@ -6,3 +6,4 @@ step.log
 crash.log
 debug_err.txt
 wv_test.log
+config.json

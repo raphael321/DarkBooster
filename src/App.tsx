@@ -21,6 +21,8 @@ import {
   Zap,
 } from "lucide-react";
 
+import { apiFetch } from "@/lib/api";
+import { useWindowActivity } from "@/lib/use-window-activity";
 import RecursiveErosionBackground from "@/components/ui/recursive-erosion";
 import ShinyButton from "@/components/ui/shiny-button";
 
@@ -104,10 +106,10 @@ interface DnsProvider {
 interface BatteryThermalStatus {
   charge_percent: number;
   power_plugged: boolean;
-  health_percent: number;
+  health_percent: number | null;
   design_mwh: number;
   full_mwh: number;
-  gpu_temp_c: number;
+  gpu_temp_c: number | null;
   active_mode: "cool" | "balanced" | "turbo";
   fan_mode?: "auto" | "max" | "custom";
   fan_speed?: number;
@@ -154,17 +156,11 @@ interface KernelMemoryXray {
 }
 
 interface ZombieEntry {
+  pid: number;
   name: string;
-  name_low: string;
-  pids: number[];
   count: number;
-  rss_bytes: number;
   ram_mb: number;
-  has_window: boolean;
-  is_blacklisted: boolean;
-  is_frozen: boolean;
-  is_vm: boolean;
-  reason: string;
+  idle_minutes: number;
 }
 
 interface DiskShortcut {
@@ -194,13 +190,12 @@ interface TelemetryData {
     vram_used_mb: number;
     vram_free_mb: number;
     vram_percent: number;
-    temp_c: number;
+    temp_c: number | null;
     util_percent: number;
     clock_mhz?: number;
-    cpu_temp_c?: number;
-    sys_temp_c?: number;
-    cpu_percent?: number;
-    cpu_freq_mhz?: number;
+    cpu_temp_c?: number | null;
+    cpu_percent?: number | null;
+    cpu_freq_mhz?: number | null;
   };
   sys_files: {
     pagefile_gb: number;
@@ -216,6 +211,7 @@ interface TelemetryData {
     auto_clean_safe_on_low_disk: boolean;
     pause_during_render: boolean;
     startup_enabled: boolean;
+    lite_mode: boolean;
   };
 }
 
@@ -302,7 +298,7 @@ function NitroTempGauge({
   label,
   size = 124,
 }: {
-  tempC: number;
+  tempC: number | null;
   label: string;
   size?: number;
 }) {
@@ -355,14 +351,14 @@ function NitroTempGauge({
           />
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-          <span className="text-3xl font-black tracking-tight text-white leading-none">{safeT}</span>
+          <span className="text-3xl font-black tracking-tight text-white leading-none">{tempC ?? "--"}</span>
           <span className="text-xs font-bold text-zinc-400 mt-0.5">°C</span>
         </div>
       </div>
       <div className="min-w-[68px]">
         <div className="text-sm font-black uppercase tracking-wider text-zinc-200">{label}</div>
         <div className={`text-[11px] font-bold ${isHot ? "text-red-400" : safeT >= 70 ? "text-amber-400" : "text-emerald-400"}`}>
-          {isHot ? "🔥 Quente" : safeT >= 70 ? "⚡ Morno" : "❄️ Normal"}
+          {tempC === null ? "Sem leitura" : isHot ? "🔥 Quente" : safeT >= 70 ? "⚡ Morno" : "❄️ Normal"}
         </div>
       </div>
     </div>
@@ -438,6 +434,8 @@ export default function App() {
   const [batteryThermal, setBatteryThermal] = useState<BatteryThermalStatus | null>(null);
   const [gamerModeActive, setGamerModeActive] = useState(false);
   const [customFanSpeed, setCustomFanSpeed] = useState(75);
+  const [fanNeedsAdmin, setFanNeedsAdmin] = useState(false);
+  const [fanResult, setFanResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [updateInfo, setUpdateInfo] = useState<{
     update_available: boolean;
     local_version: string;
@@ -467,10 +465,8 @@ export default function App() {
   // v3.0 Kernel Memory X-Ray, Zombie Hunter & Full-Access Disk State
   const [memoryXray, setMemoryXray] = useState<KernelMemoryXray | null>(null);
   const [zombiesList, setZombiesList] = useState<ZombieEntry[]>([]);
-  const [heavyAppsList, setHeavyAppsList] = useState<ZombieEntry[]>([]);
-  const [zombiesTotalMb, setZombiesTotalMb] = useState(0);
   const [diskShortcuts, setDiskShortcuts] = useState<DiskShortcut[]>([]);
-  const [autoRamPurgeEnabled, setAutoRamPurgeEnabled] = useState(true);
+  const [autoRamPurgeEnabled, setAutoRamPurgeEnabled] = useState(false);
   const [autoRamPurgePct, setAutoRamPurgePct] = useState(78);
   const [autoZombieGuard, setAutoZombieGuard] = useState(false);
 
@@ -495,6 +491,14 @@ export default function App() {
   const [pauseDuringRender, setPauseDuringRender] = useState(true);
   const [autoCleanLowDisk, setAutoCleanLowDisk] = useState(false);
   const [startupEnabled, setStartupEnabled] = useState(false);
+  const [liteMode, setLiteMode] = useState(false);
+  const activity = useWindowActivity();
+  const effectsOn = activity === "active" && !liteMode;
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("fx-paused", activity !== "active");
+    document.documentElement.classList.toggle("fx-lite", liteMode);
+  }, [activity, liteMode]);
 
   const showToast = (title: string, msg: string) => {
     setToast({ title, msg });
@@ -503,7 +507,7 @@ export default function App() {
 
   const fetchTelemetry = async () => {
     try {
-      const res = await fetch("/api/telemetry");
+      const res = await apiFetch("/api/telemetry");
       if (!res.ok) return;
       const data: TelemetryData = await res.json();
       setTelemetry(data);
@@ -512,7 +516,7 @@ export default function App() {
 
   const fetchSafeCategories = async () => {
     try {
-      const res = await fetch("/api/safe-categories");
+      const res = await apiFetch("/api/safe-categories");
       const data: { categories: SafeCategory[] } = await res.json();
       setSafeCategories(data.categories);
       const nextSel: Record<string, boolean> = {};
@@ -525,7 +529,7 @@ export default function App() {
 
   const fetchPermissionItems = async () => {
     try {
-      const res = await fetch("/api/permission-items");
+      const res = await apiFetch("/api/permission-items");
       const data: { items: PermissionItem[] } = await res.json();
       setPermissionItems(data.items);
     } catch {}
@@ -533,7 +537,7 @@ export default function App() {
 
   const fetchRamProcesses = async () => {
     try {
-      const res = await fetch("/api/ram-processes");
+      const res = await apiFetch("/api/ram-processes");
       const data: { processes: RamProcess[] } = await res.json();
       setRamProcesses(data.processes.slice(0, 6));
     } catch {}
@@ -541,7 +545,7 @@ export default function App() {
 
   const fetchPcTools = async () => {
     try {
-      const res = await fetch("/api/pc-tools");
+      const res = await apiFetch("/api/pc-tools");
       if (!res.ok) return;
       const data = await res.json();
       setStartupApps(data.startup_apps || []);
@@ -553,7 +557,7 @@ export default function App() {
   const runDnsBenchmark = async () => {
     setDnsLoading(true);
     try {
-      const res = await fetch("/api/dns-benchmark");
+      const res = await apiFetch("/api/dns-benchmark");
       const data: { providers: DnsProvider[] } = await res.json();
       setDnsProviders(data.providers || []);
     } catch {
@@ -565,10 +569,11 @@ export default function App() {
 
   const handlePcToolAction = async (payload: Record<string, unknown>, busyText?: string) => {
     if (busyText) setBusyMessage(busyText);
+    const isFan = payload.kind === "set_fan_mode";
     try {
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 6000);
-      const res = await fetch("/api/pc-tools-action", {
+      const t = setTimeout(() => ctrl.abort(), isFan ? 20000 : 6000);
+      const res = await apiFetch("/api/pc-tools-action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -581,17 +586,20 @@ export default function App() {
         setGamerModeActive(Boolean(payload.enable));
       }
       showToast(data.title || "✅ Concluído", data.message || "Configuração aplicada!");
+      setFanNeedsAdmin(Boolean(data.needs_admin));
+      if (isFan) setFanResult({ ok: Boolean(data.ok), message: data.message || "" });
       fetchPcTools();
       fetchTelemetry();
     } catch {
       setBusyMessage(null);
+      showToast("⚠️ Sem resposta", "O comando demorou demais e não foi confirmado.");
       fetchPcTools();
     }
   };
 
   const checkForUpdates = async (manual = false) => {
     try {
-      const res = await fetch("/api/check-update");
+      const res = await apiFetch("/api/check-update");
       if (!res.ok) return;
       const data = await res.json();
       setUpdateInfo(data);
@@ -612,7 +620,7 @@ export default function App() {
   const handleApplyUpdate = async () => {
     setBusyMessage("Baixando e instalando atualização do GitHub...");
     try {
-      const res = await fetch("/api/apply-update", { method: "POST" });
+      const res = await apiFetch("/api/apply-update", { method: "POST" });
       const data = await res.json();
       setBusyMessage(null);
       if (data.ok) {
@@ -635,13 +643,11 @@ export default function App() {
 
   const fetchMemoryXray = async () => {
     try {
-      const res = await fetch("/api/memory-xray");
+      const res = await apiFetch("/api/memory-xray");
       if (!res.ok) return;
       const data = await res.json();
       setMemoryXray(data.xray || null);
       setZombiesList(data.zombies || []);
-      setHeavyAppsList(data.heavy_apps || []);
-      setZombiesTotalMb(data.zombies_total_mb || 0);
       setDiskShortcuts(data.disk_shortcuts || []);
       if (data.guard) {
         setAutoRamPurgeEnabled(Boolean(data.guard.auto_ram_purge_enabled));
@@ -656,7 +662,7 @@ export default function App() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 9000);
-      const res = await fetch("/api/super-ram-boost", { method: "POST", signal: ctrl.signal });
+      const res = await apiFetch("/api/super-ram-boost", { method: "POST", signal: ctrl.signal });
       clearTimeout(t);
       const data = await res.json();
       setBusyMessage(null);
@@ -671,11 +677,11 @@ export default function App() {
   };
 
   const handleExterminateZombies = async () => {
-    setBusyMessage("Caçando e exterminando processos zumbis + limpando Kernel...");
+    setBusyMessage("Encerrando processos abandonados...");
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 10000);
-      const res = await fetch("/api/exterminate-zombies", { method: "POST", signal: ctrl.signal });
+      const res = await apiFetch("/api/exterminate-zombies", { method: "POST", signal: ctrl.signal });
       clearTimeout(t);
       const data = await res.json();
       setBusyMessage(null);
@@ -694,7 +700,7 @@ export default function App() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 7000);
-      const res = await fetch("/api/process-action", {
+      const res = await apiFetch("/api/process-action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -719,7 +725,7 @@ export default function App() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 15000);
-      const res = await fetch("/api/force-delete", {
+      const res = await apiFetch("/api/force-delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: targetPath }),
@@ -750,7 +756,7 @@ export default function App() {
 
   useEffect(() => {
     fetchTelemetry().then(() => {
-      fetch("/api/telemetry")
+      apiFetch("/api/telemetry")
         .then((r) => r.json())
         .then((d: TelemetryData) => {
           if (d?.config) {
@@ -758,6 +764,7 @@ export default function App() {
             setPauseDuringRender(d.config.pause_during_render);
             setAutoCleanLowDisk(d.config.auto_clean_safe_on_low_disk);
             setStartupEnabled(d.config.startup_enabled);
+            setLiteMode(d.config.lite_mode);
           }
         })
         .catch(() => {});
@@ -767,10 +774,27 @@ export default function App() {
     fetchRamProcesses();
     fetchMemoryXray();
     checkForUpdates(false);
-
-    const timer = setInterval(fetchTelemetry, 4500);
-    return () => clearInterval(timer);
   }, []);
+
+  // Full speed while in use, slower without focus, stopped while minimized
+  useEffect(() => {
+    if (activity === "hidden") return;
+    const timer = setInterval(fetchTelemetry, activity === "active" ? 4500 : 20000);
+    return () => clearInterval(timer);
+  }, [activity]);
+
+  // Keep the abandoned-process list fresh while its tab is open
+  useEffect(() => {
+    if (activity !== "active" || activeTab !== "hw") return;
+    const timer = setInterval(fetchMemoryXray, 30000);
+    return () => clearInterval(timer);
+  }, [activity, activeTab]);
+
+  // The desktop window never reloads this page in the middle of a task
+  useEffect(() => {
+    const w = window as Window & { __dbBusy?: boolean };
+    w.__dbBusy = Boolean(busyMessage || inspector || dupModalOpen || confirmDeleteTarget || showSettingsModal);
+  });
 
   const totalSafeBytes = useMemo(
     () => safeCategories.reduce((acc, c) => acc + c.size_bytes, 0),
@@ -809,7 +833,7 @@ export default function App() {
     setInspectorSelected({});
     setInspectorLoading(true);
     try {
-      const res = await fetch("/api/inspect-paths", {
+      const res = await apiFetch("/api/inspect-paths", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paths }),
@@ -862,7 +886,7 @@ export default function App() {
   const openProcessInspector = async (proc: RamProcess) => {
     setProcInspector({ proc, details: [], open_files: [], loading: true });
     try {
-      const res = await fetch("/api/inspect-process", {
+      const res = await apiFetch("/api/inspect-process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pids: proc.pids }),
@@ -883,7 +907,7 @@ export default function App() {
     setDupModalOpen(true);
     setDupLoading(true);
     try {
-      const res = await fetch("/api/duplicates");
+      const res = await apiFetch("/api/duplicates");
       const data: { duplicates: DuplicateGroup[] } = await res.json();
       setDuplicates(data.duplicates || []);
     } catch {
@@ -900,7 +924,7 @@ export default function App() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 15000);
-      const res = await fetch("/api/clean-safe", {
+      const res = await apiFetch("/api/clean-safe", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids }),
@@ -926,7 +950,7 @@ export default function App() {
       fetchSafeCategories();
     } catch {
       setBusyMessage(null);
-      showToast("✅ Limpeza Processada", "Atualizando dados...");
+      showToast("⏳ Limpeza ainda em andamento", "Está demorando mais que o normal. Os tamanhos serão atualizados.");
       fetchTelemetry();
       fetchSafeCategories();
     }
@@ -934,7 +958,7 @@ export default function App() {
 
   const handleOpenFolder = async (path?: string) => {
     if (!path) return;
-    await fetch("/api/open-path", {
+    await apiFetch("/api/open-path", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
@@ -949,7 +973,7 @@ export default function App() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 20000);
-      const res = await fetch("/api/delete-permission", {
+      const res = await apiFetch("/api/delete-permission", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paths: target.paths }),
@@ -958,7 +982,11 @@ export default function App() {
       clearTimeout(t);
       const data = await res.json();
       setBusyMessage(null);
-      showToast("🗑️ Espaço Liberado", `${data.freed_str} removidos com sucesso.`);
+      if (data.refused?.length) {
+        showToast("🛡️ Exclusão recusada", `${data.refused[0].reason} (${data.refused.length} item(ns) mantidos)`);
+      } else {
+        showToast("🗑️ Espaço Liberado", `${data.freed_str} removidos com sucesso.`);
+      }
       if (target.fromInspector && inspector) {
         openPathsInspector(
           inspector.title,
@@ -983,11 +1011,17 @@ export default function App() {
   };
 
   const handleHardwareAction = async (action: string, label: string) => {
+    if (
+      action === "shrink_pagefile" &&
+      !window.confirm("Reduzir a memória virtual pode derrubar renders pesados por falta de memória. Continuar?")
+    ) {
+      return;
+    }
     setBusyMessage(`${label}...`);
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 7000);
-      const res = await fetch("/api/hardware-action", {
+      const res = await apiFetch("/api/hardware-action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
@@ -1004,7 +1038,7 @@ export default function App() {
       }
     } catch {
       setBusyMessage(null);
-      showToast("⚡ Otimização Aplicada", "Memória e processos atualizados!");
+      showToast("⚠️ Sem resposta", "A ação demorou demais e não foi confirmada.");
       fetchTelemetry();
       fetchRamProcesses();
     }
@@ -1015,7 +1049,7 @@ export default function App() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 6000);
-      const res = await fetch("/api/kill-process", {
+      const res = await apiFetch("/api/kill-process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pids: proc.pids, name: proc.display_name }),
@@ -1037,7 +1071,7 @@ export default function App() {
   };
 
   const handleSaveConfig = async () => {
-    await fetch("/api/save-config", {
+    await apiFetch("/api/save-config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1045,6 +1079,7 @@ export default function App() {
         pause_during_render: pauseDuringRender,
         auto_clean_safe_on_low_disk: autoCleanLowDisk,
         startup_enabled: startupEnabled,
+        lite_mode: liteMode,
       }),
     });
     setShowSettingsModal(false);
@@ -1052,7 +1087,7 @@ export default function App() {
   };
 
   const handleMinimizeToTray = async () => {
-    await fetch("/api/minimize-to-tray", { method: "POST" });
+    await apiFetch("/api/minimize-to-tray", { method: "POST" });
     if (window.pywebview?.api?.close_to_tray) {
       await window.pywebview.api.close_to_tray();
     } else {
@@ -1064,7 +1099,7 @@ export default function App() {
     if (window.pywebview?.api?.minimize_window) {
       await window.pywebview.api.minimize_window();
     } else {
-      await fetch("/api/window-control", {
+      await apiFetch("/api/window-control", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "minimize" }),
@@ -1076,7 +1111,7 @@ export default function App() {
     if (window.pywebview?.api?.toggle_maximize) {
       await window.pywebview.api.toggle_maximize();
     } else {
-      await fetch("/api/window-control", {
+      await apiFetch("/api/window-control", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "maximize" }),
@@ -1085,7 +1120,7 @@ export default function App() {
   };
 
   const handleOpenSystemTool = async (tool: string) => {
-    const res = await fetch("/api/system-tool", {
+    const res = await apiFetch("/api/system-tool", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tool }),
@@ -1096,7 +1131,12 @@ export default function App() {
 
   const handleElevateAdmin = async () => {
     showToast("🛡️ Elevando para Administrador", "Confirme a janela do Windows para reabrir com acesso total ao sistema.");
-    await fetch("/api/elevate-admin", { method: "POST" });
+    const res = await apiFetch("/api/elevate-admin", { method: "POST" });
+    const data = await res.json();
+    if (!data.ok) {
+      showToast("Modo Admin não ativado", "A permissão do Windows foi recusada. O app continua aberto como estava.");
+      return;
+    }
     if (window.pywebview?.api?.close_to_tray) {
       await window.pywebview.api.close_to_tray();
     } else {
@@ -1109,7 +1149,7 @@ export default function App() {
     if (window.pywebview?.api?.pick_folder) {
       picked = await window.pywebview.api.pick_folder();
     }
-    const res = await fetch("/api/add-custom-folder", {
+    const res = await apiFetch("/api/add-custom-folder", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ folder: picked }),
@@ -1140,12 +1180,14 @@ export default function App() {
   return (
     <div className="relative min-h-screen w-full overflow-x-hidden bg-[#0a0908] text-white flex flex-col">
       {/* 3D RECURSIVE EROSION PARTICLE SPHERE BACKGROUND */}
-      <RecursiveErosionBackground
-        mode="dark"
-        brightness={1.0}
-        saturation={1.1}
-        className="fixed inset-0 h-full w-full pointer-events-none z-0"
-      />
+      {effectsOn && (
+        <RecursiveErosionBackground
+          mode="dark"
+          brightness={1.0}
+          saturation={1.1}
+          className="fixed inset-0 h-full w-full pointer-events-none z-0"
+        />
+      )}
 
       {/* Soft vignette leaving center sphere clearly visible */}
       <div
@@ -1322,7 +1364,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleMinimizeToTray}
-            title="Fechar para 2º Plano (<3 MB RAM na Bandeja do Sistema)"
+            title="Fechar para 2º Plano (ícone perto do relógio)"
             className="flex h-7 w-8 items-center justify-center rounded-md hover:bg-red-500/80 text-zinc-300 hover:text-white transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" />
@@ -1341,7 +1383,7 @@ export default function App() {
               DARK<span className="text-[#ff5f00]">BOOSTER</span>
             </span>
             <span className="block text-[11px] text-zinc-400">
-              {telemetry?.render.active ? "🎬 Render Ativo (Zero Impacto)" : "🟢 Monitor Ultra-Leve (~2 MB)"}
+              {telemetry?.render.active ? "🎬 Render Ativo (Zero Impacto)" : `🟢 App usando ${formatMb(telemetry?.ram.app_rss_mb ?? 0)} de RAM`}
             </span>
           </div>
         </div>
@@ -1485,7 +1527,7 @@ export default function App() {
                   percent={Math.max(gpuPct, vramPct)}
                   color="#a855f7"
                   title="RTX 4050"
-                  valueText={`${telemetry?.gpu.temp_c ?? 46}°C • ${gpuPct}% Uso`}
+                  valueText={`${telemetry?.gpu.temp_c ?? "--"}°C • ${gpuPct}% Uso`}
                   subText={`VRAM: ${formatMb(telemetry?.gpu.vram_used_mb ?? 0)} / ${formatMb(telemetry?.gpu.vram_total_mb ?? 6141)}`}
                 />
               </div>
@@ -1646,13 +1688,13 @@ export default function App() {
 
                   <div>
                     <div className="flex justify-between text-xs font-bold">
-                      <span className="text-zinc-400">CPU Utilização ({telemetry?.gpu.cpu_freq_mhz ?? 3200} MHz)</span>
-                      <span className="text-white">{telemetry?.gpu.cpu_percent ?? 18}%</span>
+                      <span className="text-zinc-400">CPU Utilização ({telemetry?.gpu.cpu_freq_mhz ?? "--"} MHz)</span>
+                      <span className="text-white">{telemetry?.gpu.cpu_percent ?? "--"}%</span>
                     </div>
                     <div className="mt-1 h-2 w-full rounded-full bg-white/10 overflow-hidden">
                       <div
                         className="h-full rounded-full bg-gradient-to-r from-amber-400 to-[#ff5f00] transition-all duration-500"
-                        style={{ width: `${Math.max(4, telemetry?.gpu.cpu_percent ?? 18)}%` }}
+                        style={{ width: `${telemetry?.gpu.cpu_percent ?? 0}%` }}
                       />
                     </div>
                   </div>
@@ -1677,9 +1719,8 @@ export default function App() {
                 <div className="text-[10px] font-black tracking-[0.3em] text-zinc-500 uppercase">
                   TEMPERATURA AO VIVO
                 </div>
-                <NitroTempGauge tempC={telemetry?.gpu.temp_c ?? 50} label="GPU" size={118} />
-                <NitroTempGauge tempC={telemetry?.gpu.cpu_temp_c ?? 64} label="CPU" size={118} />
-                <NitroTempGauge tempC={telemetry?.gpu.sys_temp_c ?? 52} label="Sistema" size={118} />
+                <NitroTempGauge tempC={telemetry?.gpu.temp_c ?? null} label="GPU" size={118} />
+                <NitroTempGauge tempC={telemetry?.gpu.cpu_temp_c ?? null} label="CPU" size={118} />
               </div>
 
               {/* RIGHT COLUMN (4 cols): Perfil de Cenário + Ventoinhas + Monitorização 6-Tile Grid */}
@@ -1820,6 +1861,20 @@ export default function App() {
                       }
                       className="w-full accent-[#ff5f00] cursor-pointer"
                     />
+                    {fanResult && (
+                      <p className={`text-[11px] ${fanResult.ok ? "text-emerald-300" : "text-amber-300"}`}>
+                        {fanResult.message}
+                      </p>
+                    )}
+                    {fanNeedsAdmin && (
+                      <button
+                        type="button"
+                        onClick={handleElevateAdmin}
+                        className="w-full rounded-xl bg-amber-500/25 border border-amber-400 py-1.5 text-xs font-bold text-amber-100 cursor-pointer"
+                      >
+                        Ativar Modo Admin
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1835,24 +1890,24 @@ export default function App() {
                     </div>
                     <div className="rounded-xl bg-black/55 border border-white/10 p-2.5 text-center">
                       <div className="text-[10px] font-bold text-zinc-400">GPU</div>
-                      <div className="text-lg font-black text-[#ff9253] mt-0.5">{telemetry?.gpu.temp_c ?? 50}°C</div>
+                      <div className="text-lg font-black text-[#ff9253] mt-0.5">{telemetry?.gpu.temp_c ?? "--"}°C</div>
                     </div>
                     <div className="rounded-xl bg-black/55 border border-white/10 p-2.5 text-center">
                       <div className="text-[10px] font-bold text-zinc-400">CPU</div>
                       <div className="text-lg font-black text-white mt-0.5">
-                        {telemetry?.gpu.cpu_percent ?? 18}%
+                        {telemetry?.gpu.cpu_percent ?? "--"}%
                       </div>
                     </div>
                     <div className="rounded-xl bg-black/55 border border-white/10 p-2.5 text-center">
                       <div className="text-[10px] font-bold text-zinc-400">CPU</div>
                       <div className="text-lg font-black text-[#ff5f00] mt-0.5">
-                        {telemetry?.gpu.cpu_temp_c ?? 64}°C
+                        {telemetry?.gpu.cpu_temp_c ?? "--"}°C
                       </div>
                     </div>
                     <div className="rounded-xl bg-black/55 border border-white/10 p-2.5 text-center">
-                      <div className="text-[10px] font-bold text-zinc-400">Sistema</div>
+                      <div className="text-[10px] font-bold text-zinc-400">SSD livre</div>
                       <div className="text-lg font-black text-amber-300 mt-0.5">
-                        {telemetry?.gpu.sys_temp_c ?? 52}°C
+                        {telemetry?.ssd.free_gb.toFixed(0) ?? "--"} GB
                       </div>
                     </div>
                     <div className="rounded-xl bg-black/55 border border-white/10 p-2.5 text-center">
@@ -2190,7 +2245,7 @@ export default function App() {
                   <h3 className="text-base font-black text-white mt-0.5">
                     C:\pagefile.sys ({telemetry?.sys_files.pagefile_gb ?? 31.31} GB)
                   </h3>
-                  <p className="text-xs text-zinc-400 mt-0.5">Reduz para 4-8 GB e devolve ~25 GB ao reiniciar.</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">Reduz para 4-8 GB ao reiniciar. Risco: renders pesados podem falhar por falta de memória.</p>
                 </div>
                 <div onClick={(e) => e.stopPropagation()}>
                   <ShinyButton
@@ -2258,7 +2313,7 @@ export default function App() {
               >
                 <div>
                   <span className="text-[11px] font-bold uppercase text-purple-400">
-                    RTX 4050 • {telemetry?.gpu.temp_c ?? 46}°C (Clique p/ ver arquivos)
+                    RTX 4050 • {telemetry?.gpu.temp_c ?? "--"}°C (Clique p/ ver arquivos)
                   </span>
                   <h3 className="text-base font-black text-white mt-0.5">Limpar Shader Cache & TRIM SSD</h3>
                   <p className="text-xs text-zinc-400 mt-0.5">Remove engasgos de render e otimiza escrita NVMe.</p>
@@ -2274,6 +2329,53 @@ export default function App() {
                   />
                 </div>
               </div>
+            </div>
+
+            {/* Abandoned processes: found in the background, ended by one click or automatically */}
+            <div className="gleam-panel gleam-panel-green p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span className="text-sm font-extrabold text-white">🧟 Processos abandonados na RAM</span>
+                  <span className="block text-[11px] text-zinc-400">
+                    {zombiesList.length > 0
+                      ? `${zombiesList.length} confirmado(s), ~${formatMb(zombiesList.reduce((a, z) => a + z.ram_mb, 0))}`
+                      : "Nenhum confirmado. A busca roda a cada minuto e exige 3 minutos sem atividade."}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleProcessAction({
+                        action: "save_ram_guard",
+                        auto_ram_purge_enabled: autoRamPurgeEnabled,
+                        auto_ram_purge_pct: autoRamPurgePct,
+                        auto_zombie_guard: !autoZombieGuard,
+                      })
+                    }
+                    className="rounded-xl bg-white/10 hover:bg-white/20 px-3 py-2 text-xs font-bold text-zinc-200 cursor-pointer"
+                  >
+                    Encerrar sozinho: {autoZombieGuard ? "ligado" : "desligado"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={zombiesList.length === 0}
+                    onClick={handleExterminateZombies}
+                    className="rounded-xl bg-emerald-500/25 hover:bg-emerald-500/45 disabled:opacity-40 px-3 py-2 text-xs font-bold text-emerald-100 cursor-pointer"
+                  >
+                    Encerrar agora
+                  </button>
+                </div>
+              </div>
+              {zombiesList.length > 0 && (
+                <ul className="mt-3 space-y-1 text-xs text-zinc-300">
+                  {zombiesList.map((z) => (
+                    <li key={z.pid}>
+                      {z.name} ({z.count}x), {formatMb(z.ram_mb)}, parado há {z.idle_minutes} min
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
 
             {/* Compact Top 6 RAM Processes — Click Any App to Inspect Its .exe & Instances! */}
@@ -2404,10 +2506,10 @@ export default function App() {
                   </div>
                   <div className="text-right">
                     <div className="text-sm font-black text-cyan-300">
-                      Saúde: {batteryThermal?.health_percent ?? 94}%
+                      Saúde: {batteryThermal?.health_percent ?? "--"}%
                     </div>
                     <div className="text-[11px] text-zinc-400">
-                      GPU: {telemetry?.gpu.temp_c ?? 46}°C
+                      GPU: {telemetry?.gpu.temp_c ?? "--"}°C
                     </div>
                   </div>
                 </div>
@@ -2416,12 +2518,12 @@ export default function App() {
                 <div className="space-y-1">
                   <div className="flex justify-between text-[11px] text-zinc-300 font-semibold">
                     <span>Vida Útil Real da Bateria (Capacidade Atual vs. Fábrica)</span>
-                    <span className="text-emerald-400 font-bold">{batteryThermal?.health_percent ?? 94}% Saudável</span>
+                    <span className="text-emerald-400 font-bold">{batteryThermal?.health_percent ?? "--"}% Saudável</span>
                   </div>
                   <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
                     <div
                       className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400"
-                      style={{ width: `${batteryThermal?.health_percent ?? 94}%` }}
+                      style={{ width: `${batteryThermal?.health_percent ?? "--"}%` }}
                     />
                   </div>
                 </div>
@@ -3292,6 +3394,15 @@ export default function App() {
                   className="accent-[#ff5f00]"
                 />
                 <span className="text-zinc-200">Iniciar silenciosamente junto com o Windows</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={liteMode}
+                  onChange={(e) => setLiteMode(e.target.checked)}
+                  className="accent-[#ff5f00]"
+                />
+                <span className="text-zinc-200">Modo leve: sem animações, usa menos RAM e processador</span>
               </label>
               <div className="pt-3 border-t border-white/10 space-y-2">
                 <div className="flex items-center justify-between">
