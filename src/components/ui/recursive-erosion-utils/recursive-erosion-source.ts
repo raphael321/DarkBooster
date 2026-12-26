@@ -52,7 +52,7 @@ export const recursiveErosionSource = `<!DOCTYPE html>
     return s1 + s2;
   }
 
-  // Smooth 800-particle Fibonacci sphere at 35 FPS (<2% CPU)
+  // Smooth 800-particle Fibonacci sphere at 20 FPS
   const NUM_PARTICLES = 800;
   const particles = [];
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -75,15 +75,30 @@ export const recursiveErosionSource = `<!DOCTYPE html>
 
   let time = 0;
   let lastFrame = 0;
-  const FRAME_MS = 28; // Smooth 35 FPS
+  const FRAME_MS = 50; // 20 FPS
+
+  let paused = false;
+  let running = true;
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent) return;
+    paused = Boolean(event.data && event.data.paused);
+    if (!paused && !running) {
+      running = true;
+      requestAnimationFrame(render);
+    }
+  });
 
   function render(now) {
+    if (paused) {
+      running = false;
+      return;
+    }
     requestAnimationFrame(render);
     if (document.hidden || (now - lastFrame) < FRAME_MS) {
       return;
     }
     lastFrame = now;
-    time += 0.014;
+    time += 0.025;
     const isLight = document.documentElement.dataset.sfMode === 'light';
 
     ctx.fillStyle = isLight ? '#f4f3f1' : '#0a0908';

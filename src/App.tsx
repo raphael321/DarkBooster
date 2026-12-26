@@ -493,7 +493,6 @@ export default function App() {
   const [startupEnabled, setStartupEnabled] = useState(false);
   const [liteMode, setLiteMode] = useState(false);
   const activity = useWindowActivity();
-  const effectsOn = activity === "active" && !liteMode;
 
   useEffect(() => {
     document.documentElement.classList.toggle("fx-paused", activity !== "active");
@@ -776,10 +775,11 @@ export default function App() {
     checkForUpdates(false);
   }, []);
 
-  // Full speed while in use, slower without focus or minimized, stopped when hidden
+  // Refresh at once when the window is used again, slower when it is just open
   useEffect(() => {
     if (activity === "hidden") return;
-    const timer = setInterval(fetchTelemetry, activity === "active" ? 4500 : 20000);
+    if (activity === "active") fetchTelemetry();
+    const timer = setInterval(fetchTelemetry, activity === "active" ? 4500 : 10000);
     return () => clearInterval(timer);
   }, [activity]);
 
@@ -1180,9 +1180,10 @@ export default function App() {
   return (
     <div className="relative min-h-screen w-full overflow-x-hidden bg-[#0a0908] text-white flex flex-col">
       {/* 3D RECURSIVE EROSION PARTICLE SPHERE BACKGROUND */}
-      {effectsOn && (
+      {!liteMode && (
         <RecursiveErosionBackground
           mode="dark"
+          paused={activity !== "active"}
           brightness={1.0}
           saturation={1.1}
           className="fixed inset-0 h-full w-full pointer-events-none z-0"

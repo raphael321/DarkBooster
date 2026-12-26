@@ -423,7 +423,7 @@ def run_native_webview_window():
         while True:
             time.sleep(60)
             try:
-                limit = int(scanner.load_config().get("window_ram_limit_mb", 900))
+                limit = int(scanner.load_config().get("window_ram_limit_mb", 1500))
                 used = 0
                 for child in psutil.Process().children(recursive=True):
                     try:

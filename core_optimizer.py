@@ -204,38 +204,54 @@ _gpu_cache = {
 }
 
 
+RENDER_CPU_RATIO = 0.05  # 5% of one core
+RENDER_GRACE_SECONDS = 60
+_render_seen: dict[tuple[int, float], dict] = {}
+
+
+def _render_label(proc: psutil.Process, raw_name: str) -> str | None:
+    name = raw_name.lower()
+    if name in RENDER_PROCESS_NAMES:
+        return raw_name
+    if name == "chrome-headless-shell.exe":
+        return "Headless Render"
+    if name == "node.exe" and "remotion" in " ".join(proc.cmdline()).lower():
+        return "node.exe (Remotion)"
+    return None
+
+
 def is_rendering_active() -> tuple[bool, list[str]]:
     """
-    Detects if a video rendering process is currently running.
-    Only reads cmdline on node.exe/chrome-headless-shell.exe so it takes < 2ms!
+    Detects a render in progress: a known program that is really using the CPU.
+    A process seen for the first time counts as rendering until it proves idle, and short
+    pauses are ignored for RENDER_GRACE_SECONDS. An editor or browser left open does not count.
     """
     now = time.time()
     if (now - _render_cache["ts"]) < 10.0:
         return _render_cache["active"], _render_cache["apps"]
 
-    active = []
+    active = set()
+    current = {}
     for proc in psutil.process_iter(["name"]):
         try:
-            raw_name = proc.info.get("name") or ""
-            name = raw_name.lower()
-            if name in RENDER_PROCESS_NAMES:
-                active.append(raw_name)
-            elif name == "chrome-headless-shell.exe":
-                active.append("Headless Render")
-            elif name == "node.exe":
-                try:
-                    cmd = " ".join(proc.cmdline()).lower()
-                    if "remotion" in cmd:
-                        active.append("node.exe (Remotion)")
-                except Exception:
-                    pass
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            label = _render_label(proc, proc.info.get("name") or "")
+            if not label:
+                continue
+            key = (proc.pid, proc.create_time())
+            cpu = sum(proc.cpu_times()[:2])
+        except (psutil.Error, OSError):
             continue
-    unique_active = sorted(set(active))
-    _render_cache["ts"] = now
-    _render_cache["active"] = len(unique_active) > 0
-    _render_cache["apps"] = unique_active
-    return (len(unique_active) > 0, unique_active)
+        old = _render_seen.get(key)
+        busy_at = now
+        if old and cpu - old["cpu"] < (now - old["ts"]) * RENDER_CPU_RATIO:
+            busy_at = old["busy_at"]
+        current[key] = {"cpu": cpu, "ts": now, "busy_at": busy_at}
+        if now - busy_at < RENDER_GRACE_SECONDS:
+            active.add(label)
+    _render_seen.clear()
+    _render_seen.update(current)
+    _render_cache.update(ts=now, active=bool(active), apps=sorted(active))
+    return _render_cache["active"], _render_cache["apps"]
 
 
 PROTECTED_SYSTEM_PROCESSES = {

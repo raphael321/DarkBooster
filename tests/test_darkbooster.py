@@ -234,6 +234,29 @@ class Orphans(unittest.TestCase):
         self.assertFalse(opt.OrphanTracker._parent_is_gone(psutil.Process(child)))
 
 
+class RenderDetection(unittest.TestCase):
+    def check(self, cpu_per_second):
+        proc = mock.Mock(pid=7, info={"name": "chrome-headless-shell.exe"})
+        proc.create_time.return_value = 1.0
+        opt._render_seen.clear()
+        opt._render_cache["ts"] = 0.0
+        results = []
+        with mock.patch.object(opt.psutil, "process_iter", return_value=[proc]), \
+                mock.patch.object(opt.time, "time") as clock:
+            for t in (1000, 1030, 1070):
+                clock.return_value = t
+                proc.cpu_times.return_value = (t * cpu_per_second, 0)
+                results.append(opt.is_rendering_active()[0])
+        opt._render_cache["ts"] = 0.0
+        return results
+
+    def test_idle_browser_stops_counting_as_render(self):
+        self.assertEqual(self.check(0), [True, True, False])
+
+    def test_working_render_keeps_counting(self):
+        self.assertEqual(self.check(0.8), [True, True, True])
+
+
 class Fans(unittest.TestCase):
     OK_CUSTOM = {"set": [0, 0, 0], "mode": 0xC300, "speed": [60 << 8, 60 << 8],
                  "before": [2100 << 8, 2000 << 8], "after": [4200 << 8, 4000 << 8]}

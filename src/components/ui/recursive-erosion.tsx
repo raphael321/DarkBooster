@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, type CSSProperties } from "react";
 
 import { recursiveErosionSource } from "./recursive-erosion-utils/recursive-erosion-source";
 
@@ -31,6 +31,8 @@ export type RecursiveErosionBackgroundProps = {
   hue?: number;
   saturation?: number;
   brightness?: number;
+  /** Freezes the last frame, which costs no CPU. */
+  paused?: boolean;
   className?: string;
   style?: CSSProperties;
 };
@@ -138,6 +140,7 @@ function RecursiveErosionBackground({
   hue = RECURSIVE_EROSION_DEFAULTS.hue,
   saturation = RECURSIVE_EROSION_DEFAULTS.saturation,
   brightness = RECURSIVE_EROSION_DEFAULTS.brightness,
+  paused = false,
   className,
   style,
 }: RecursiveErosionBackgroundProps) {
@@ -147,6 +150,10 @@ function RecursiveErosionBackground({
     () => buildFocusedDocument(RECURSIVE_EROSION_EFFECT, safeMode),
     [safeMode],
   );
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const sendPaused = () => frameRef.current?.contentWindow?.postMessage({ paused }, "*");
+  useEffect(sendPaused, [paused]);
+
   const safeHue = clamp(hue, -180, 180);
   const safeSaturation = clamp(saturation, 0, 2);
   const safeBrightness = clamp(brightness, 0.35, 1.65);
@@ -157,6 +164,8 @@ function RecursiveErosionBackground({
 
   return (
     <iframe
+      ref={frameRef}
+      onLoad={sendPaused}
       className={className}
       data-mode={safeMode}
       title={RECURSIVE_EROSION_EFFECT.title}

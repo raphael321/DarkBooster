@@ -21,7 +21,7 @@ DEFAULT_CONFIG = {
     "auto_zombie_guard": False,
     "zombie_blacklist": [],
     "lite_mode": False,
-    "window_ram_limit_mb": 900,
+    "window_ram_limit_mb": 1500,
     "check_interval_seconds": 60,
     "custom_channel_paths": [
         os.path.join(USERPROFILE, "shorts"),
